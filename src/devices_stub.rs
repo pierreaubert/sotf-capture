@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+#[path = "devices/classify.rs"]
+mod classify;
+pub use classify::*;
+
 /// Represents information about an audio device
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioDevice {
@@ -25,6 +29,14 @@ pub struct AudioDevice {
     pub supported_configs: Vec<AudioConfig>,
     pub default_config: Option<AudioConfig>,
     pub available_sample_rates: Vec<u32>,
+}
+
+impl AudioDevice {
+    /// What this endpoint actually is; see the cpal-backed module.
+    #[must_use]
+    pub fn device_class(&self) -> DeviceClass {
+        classify_device(&self.name, self.device_id.as_deref())
+    }
 }
 
 /// Represents audio configuration parameters
@@ -121,6 +133,33 @@ pub fn get_audio_devices() -> Result<HashMap<String, Vec<AudioDevice>>, String> 
         }],
     );
     Ok(devices_map)
+}
+
+/// Fast input-only enumeration; mirrors the cpal-backed module.
+/// tvOS exposes no microphone to third-party apps, so this is empty.
+///
+/// # Errors
+/// Never fails; the `Result` mirrors the fallible cpal-backed signature.
+pub fn list_input_devices() -> Result<Vec<AudioDevice>, String> {
+    Ok(Vec::new())
+}
+
+/// Fast output-only enumeration; mirrors the cpal-backed module.
+/// On tvOS this is the single system output route.
+///
+/// # Errors
+/// Never fails; the `Result` mirrors the fallible cpal-backed signature.
+pub fn list_output_devices() -> Result<Vec<AudioDevice>, String> {
+    Ok(vec![AudioDevice {
+        device_id: Some(TVOS_SYSTEM_OUTPUT_ID.to_string()),
+        name: TVOS_SYSTEM_OUTPUT_NAME.to_string(),
+        display_info: Some("tvOS Audio".to_string()),
+        is_input: false,
+        is_default: true,
+        supported_configs: vec![],
+        default_config: Some(tvos_default_output_config()),
+        available_sample_rates: vec![tvos_default_output_config().sample_rate],
+    }])
 }
 
 #[must_use]

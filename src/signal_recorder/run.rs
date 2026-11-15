@@ -40,6 +40,7 @@ use math_audio_dsp::signals::gen_tone;
 )]
 pub fn run_bass_anchor(
     channel_indices: &[u16],
+    output_stream_width: Option<u16>,
     channel_names: &[String],
     sample_rate: u32,
     bass_freq_hz: f32,
@@ -55,6 +56,7 @@ pub fn run_bass_anchor(
 ) -> Result<BassAnchorResults, String> {
     let (results, _recorded, _loopback, _input_sr) = run_bass_anchor_core(
         channel_indices,
+        output_stream_width,
         channel_names,
         sample_rate,
         bass_freq_hz,
@@ -96,6 +98,7 @@ pub fn run_bass_anchor(
 )]
 pub fn run_bass_anchor_with_recording(
     channel_indices: &[u16],
+    output_stream_width: Option<u16>,
     channel_names: &[String],
     sample_rate: u32,
     bass_freq_hz: f32,
@@ -113,6 +116,7 @@ pub fn run_bass_anchor_with_recording(
 ) -> Result<BassAnchorResults, String> {
     let (results, recorded, loopback_recorded, input_sr) = run_bass_anchor_core(
         channel_indices,
+        output_stream_width,
         channel_names,
         sample_rate,
         bass_freq_hz,
@@ -189,6 +193,7 @@ pub fn run_bass_anchor_with_recording(
 )]
 fn run_bass_anchor_core(
     channel_indices: &[u16],
+    output_stream_width: Option<u16>,
     channel_names: &[String],
     sample_rate: u32,
     bass_freq_hz: f32,
@@ -269,6 +274,7 @@ fn run_bass_anchor_core(
     // Play + record via the shared scaffolding.
     let capture = play_per_channel_and_record_mono(
         channel_indices,
+        output_stream_width,
         sample_rate,
         &tone,
         silence_duration_ms,
@@ -389,6 +395,7 @@ pub fn run_spl_calibration(
 
     let capture = play_per_channel_and_record_mono(
         &[output_channel],
+        None,
         sample_rate,
         &tone,
         // Short silence so the tone starts cleanly but the whole

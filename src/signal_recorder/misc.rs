@@ -124,6 +124,35 @@ pub(super) fn drain_capture<T>(consumer: &mut rtrb::Consumer<T>, expected_len: u
 /// always kept (appended in parentheses) for debugging; when no advice
 /// applies, the result is just `"{context}: {err}"`, i.e. identical to the
 /// previous formatting.
+/// Whether a PipeWire server is detectable on this host. Split out
+/// from the advice text so both wordings are unit-testable without
+/// depending on the test machine's audio setup.
+fn pipewire_active() -> bool {
+    #[cfg(all(target_os = "linux", feature = "capture-io"))]
+    {
+        crate::devices::is_pipewire()
+    }
+    #[cfg(not(all(target_os = "linux", feature = "capture-io")))]
+    {
+        false
+    }
+}
+
+/// Advice for a busy-device error. The overwhelmingly common Linux
+/// case (#247): the user picked a direct ALSA hw: device, but
+/// PipeWire/WirePlumber owns that hardware PCM, so the open is EBUSY
+/// forever and closing "other apps" will never fix it — name the
+/// actual remedy instead.
+pub(super) fn busy_device_advice(pipewire_active: bool) -> &'static str {
+    if pipewire_active {
+        "The device is busy because PipeWire owns the hardware device. \
+         Select the PipeWire (or PulseAudio/default) device instead of the \
+         direct ALSA (hw:) device, then try again."
+    } else {
+        "The device is busy — close other apps using it and try again."
+    }
+}
+
 pub fn actionable_capture_error(context: &str, err: &dyn std::fmt::Display) -> String {
     let raw = err.to_string();
     let lower = raw.to_lowercase();
@@ -151,7 +180,7 @@ pub fn actionable_capture_error(context: &str, err: &dyn std::fmt::Display) -> S
             "Check the OS microphone privacy settings, then restart the app."
         }
     } else if lower.contains("busy") || lower.contains("in use") || lower.contains("exclusive") {
-        "The device is busy — close other apps using it and try again."
+        busy_device_advice(pipewire_active())
     } else if lower.contains("not found")
         || lower.contains("no such device")
         || lower.contains("no default input device")

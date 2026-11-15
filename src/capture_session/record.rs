@@ -299,6 +299,7 @@ fn wake_session_chain<R: SessionResult>(
                 inputs: inputs.clone(),
                 output_device: session.plan().output_device.clone(),
                 output_channel: first_source.output_channel,
+                output_stream_width: plan_output_stream_width(session),
                 output_overrides: Vec::new(),
                 sample_rate_hz: rate,
                 stimulus: stimulus.clone(),
@@ -377,6 +378,22 @@ const PROBE_WAV_FILE: &str = "probe.wav";
 #[cfg(any(test, feature = "capture-io"))]
 const BASS_ANCHOR_WAV_FILE: &str = "bass-anchor.wav";
 
+/// Stream width the plan's output indices are interpreted against:
+/// one past the highest declared output channel (sources plus the
+/// timing-reference emitter). Declared on every request so backends
+/// never truncate the stream to a single take's highest index,
+/// which would let ALSA/PipeWire reassign positions (sotf#258).
+fn plan_output_stream_width(session: &ValidatedCaptureSession) -> Option<u16> {
+    let plan = session.plan();
+    let highest = plan
+        .sources
+        .iter()
+        .map(|source| source.output_channel)
+        .chain([super::timing_emitter_channel(session)])
+        .max()?;
+    Some(highest.saturating_add(1))
+}
+
 /// Run declared probe/anchor passes after the sweeps and journal them.
 ///
 /// Channels follow the plan sources in order; the first microphone records.
@@ -395,6 +412,7 @@ pub(crate) fn run_auxiliary_passes(
     mut manifest: RawCaptureManifest,
     mut probe_runner: impl FnMut(
         &[u16],
+        Option<u16>,
         &[String],
         u32,
         f32,
@@ -408,6 +426,7 @@ pub(crate) fn run_auxiliary_passes(
     ) -> Result<crate::signal_recorder::ProbeDelayResults, String>,
     mut anchor_runner: impl FnMut(
         &[u16],
+        Option<u16>,
         &[String],
         u32,
         f32,
@@ -464,6 +483,7 @@ pub(crate) fn run_auxiliary_passes(
         let wav = output_directory.join(PROBE_WAV_FILE);
         match probe_runner(
             &channels,
+            plan_output_stream_width(session),
             &names,
             plan.sample_rate_hz,
             probe.probe_duration_ms,
@@ -497,6 +517,7 @@ pub(crate) fn run_auxiliary_passes(
         let wav = output_directory.join(BASS_ANCHOR_WAV_FILE);
         match anchor_runner(
             &channels,
+            plan_output_stream_width(session),
             &names,
             plan.sample_rate_hz,
             anchor.bass_freq_hz,
@@ -713,6 +734,7 @@ fn record_with<R: SessionResult>(
                         inputs,
                         output_device: session.plan().output_device.clone(),
                         output_channel: source.output_channel,
+                        output_stream_width: plan_output_stream_width(session),
                         output_overrides: [
                             manifest.stimulus.start_chirp_offset,
                             manifest.stimulus.end_chirp_offset,

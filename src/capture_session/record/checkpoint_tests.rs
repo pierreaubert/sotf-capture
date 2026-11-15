@@ -78,8 +78,8 @@ fn crash_during_probe_retains_a_nonterminal_checkpoint() {
             &root.join("capture"),
             &Arc::new(AtomicBool::new(false)),
             manifest,
-            |_, _, _, _, _, _, _, _, _, _, _| std::process::exit(74),
-            |_, _, _, _, _, _, _, _, _, _, _, _, _, _, _| panic!("anchor must not run"),
+            |_, _, _, _, _, _, _, _, _, _, _, _| std::process::exit(74),
+            |_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _| panic!("anchor must not run"),
         )
         .unwrap();
         panic!("crash point was not reached");
@@ -112,7 +112,7 @@ fn probe_result_save_failure_cannot_commit_completion() {
         &output,
         &Arc::new(AtomicBool::new(false)),
         manifest,
-        |_, _, rate, _, _, _, _, _, wav, _, _| {
+        |_, _, _, rate, _, _, _, _, _, wav, _, _| {
             // Deterministic cross-platform publication fault. Keep the previous
             // journal bytes in a backup while a directory blocks atomic rename.
             std::fs::rename(&target, &backup).unwrap();
@@ -120,7 +120,7 @@ fn probe_result_save_failure_cannot_commit_completion() {
             crate::signal_recorder::write_wav_file(wav, &[0.0; 8], rate, 1).unwrap();
             Ok(canned_probe())
         },
-        |_, _, _, _, _, _, _, _, _, _, _, _, _, _, _| panic!("anchor must not run"),
+        |_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _| panic!("anchor must not run"),
     )
     .unwrap_err();
     assert!(error.contains("cannot save capture journal"), "{error}");

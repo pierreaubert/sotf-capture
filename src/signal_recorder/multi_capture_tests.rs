@@ -14,6 +14,7 @@ fn request() -> MultiCaptureRequest {
         ],
         output_device: "DAC".into(),
         output_channel: 1,
+        output_stream_width: None,
         output_overrides: Vec::new(),
         sample_rate_hz: 48_000,
         stimulus: vec![0.0, 0.25, -0.5, 0.0],
@@ -104,24 +105,25 @@ fn negotiation_requires_exact_rate_and_all_requested_channels() {
         range(2, 44_100, 44_100, cpal::SampleFormat::F32),
         range(4, 48_000, 96_000, cpal::SampleFormat::I16),
     ];
-    let config = exact_config(ranges.clone().into_iter(), 3, 48_000).unwrap();
+    let config = exact_config(ranges.clone().into_iter(), 3, 48_000, None).unwrap();
     assert_eq!(config.sample_rate(), 48_000);
     assert_eq!(config.channels(), 4);
     assert_eq!(config.sample_format(), cpal::SampleFormat::I16);
-    assert!(exact_config(ranges.clone().into_iter(), 5, 48_000).is_err());
-    assert!(exact_config(ranges.into_iter(), 3, 44_100).is_err());
+    assert!(exact_config(ranges.clone().into_iter(), 5, 48_000, None).is_err());
+    assert!(exact_config(ranges.into_iter(), 3, 44_100, None).is_err());
 }
 
 #[test]
 fn fireface_native_stream_width_supports_low_numbered_routes() {
     let ranges = vec![range(94, 48_000, 48_000, cpal::SampleFormat::F32)];
     for required_channels in [1, 5, 10] {
-        let config = exact_config(ranges.clone().into_iter(), required_channels, 48_000).unwrap();
+        let config =
+            exact_config(ranges.clone().into_iter(), required_channels, 48_000, None).unwrap();
         assert_eq!(config.channels(), 94);
         assert_eq!(config.sample_rate(), 48_000);
     }
-    assert!(exact_config(ranges.clone().into_iter(), 95, 48_000).is_err());
-    assert!(exact_config(ranges.into_iter(), 5, 44_100).is_err());
+    assert!(exact_config(ranges.clone().into_iter(), 95, 48_000, None).is_err());
+    assert!(exact_config(ranges.into_iter(), 5, 44_100, None).is_err());
 
     let (mut producer, mut consumer) = rtrb::RingBuffer::new(5);
     let failed = AtomicBool::new(false);

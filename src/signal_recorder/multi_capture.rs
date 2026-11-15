@@ -104,14 +104,25 @@ fn exact_config(
     supported: impl Iterator<Item = cpal::SupportedStreamConfigRange>,
     required_channels: u16,
     rate: u32,
+    preferred_channels: Option<u16>,
 ) -> Result<cpal::SupportedStreamConfig, String> {
+    let preferred = preferred_channels.filter(|&p| p >= required_channels);
     supported
         // Selected routes are bounded separately. Interfaces such as Fireface
         // expose wider native streams even when only low-numbered routes are used.
         .filter(|c| c.channels() >= required_channels
             && c.min_sample_rate() <= rate && c.max_sample_rate() >= rate
             && measurement_sample_format_rank(c.sample_format()) < 12)
-        .min_by_key(|c| (measurement_sample_format_rank(c.sample_format()), c.channels()))
+        // Exact preferred width first (indices are interpreted against
+        // it; a narrower stream gets positions reassigned, sotf#258),
+        // then best format, then narrowest.
+        .min_by_key(|c| {
+            (
+                u8::from(preferred != Some(c.channels())),
+                measurement_sample_format_rank(c.sample_format()),
+                c.channels(),
+            )
+        })
         .map(|c| c.with_sample_rate(rate))
         .ok_or_else(|| format!("device cannot capture/play {required_channels} channels at exactly {rate} Hz in a supported PCM format"))
 }
@@ -569,6 +580,13 @@ fn capture_native(
             .unwrap_or(request.output_channel)
             + 1,
         request.sample_rate_hz,
+        // Caller-declared layout width, else the output's own default
+        // width: never truncate to max_route+1 on a server PCM.
+        Some(request.output_stream_width.unwrap_or_else(|| {
+            output
+                .default_output_config()
+                .map_or(2, |cfg| cfg.channels())
+        })),
     )?;
     let output_sample_format = format!("{:?}", output_config.sample_format());
     let output_device_id = output
@@ -614,6 +632,7 @@ fn capture_native(
                 .map_err(|e| e.to_string())?,
             channels,
             request.sample_rate_hz,
+            None,
         )
         .map_err(|e| format!("{}: {e}", group.name))?;
         for (index, _) in &group.routes {

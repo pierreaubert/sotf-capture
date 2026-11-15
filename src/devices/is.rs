@@ -98,7 +98,7 @@ pub fn verify_working_sample_rate(
                             ts.fetch_add(data.len() as u64, Ordering::Relaxed);
                             data.fill(0.0);
                         },
-                        |_err| {},
+                        |err| log::debug!("[AUDIO] rate-probe stream error: {err}"),
                         None,
                     ) {
                         result = Some(s);
@@ -114,7 +114,7 @@ pub fn verify_working_sample_rate(
                             ts.fetch_add(data.len() as u64, Ordering::Relaxed);
                             data.fill(0);
                         },
-                        |_err| {},
+                        |err| log::debug!("[AUDIO] rate-probe stream error: {err}"),
                         None,
                     ) {
                         result = Some(s);
@@ -130,7 +130,7 @@ pub fn verify_working_sample_rate(
                             ts.fetch_add(data.len() as u64, Ordering::Relaxed);
                             data.fill(0);
                         },
-                        |_err| {},
+                        |err| log::debug!("[AUDIO] rate-probe stream error: {err}"),
                         None,
                     ) {
                         result = Some(s);
@@ -146,7 +146,7 @@ pub fn verify_working_sample_rate(
                             ts.fetch_add(data.len() as u64, Ordering::Relaxed);
                             data.fill(0);
                         },
-                        |_err| {},
+                        |err| log::debug!("[AUDIO] rate-probe stream error: {err}"),
                         None,
                     ) {
                         result = Some(s);
@@ -162,7 +162,7 @@ pub fn verify_working_sample_rate(
                             ts.fetch_add(data.len() as u64, Ordering::Relaxed);
                             data.fill(u16::from_sample(0.0f32));
                         },
-                        |_err| {},
+                        |err| log::debug!("[AUDIO] rate-probe stream error: {err}"),
                         None,
                     ) {
                         result = Some(s);
@@ -247,7 +247,8 @@ pub fn is_null_device(name: &str) -> bool {
 
 /// Detect if `PipeWire` is the active audio server on Linux.
 #[cfg(target_os = "linux")]
-fn is_pipewire() -> bool {
+#[must_use]
+pub fn is_pipewire() -> bool {
     // PIPEWIRE_RUNTIME_DIR is set by PipeWire when it's the active audio server
     if std::env::var("PIPEWIRE_RUNTIME_DIR").is_ok() {
         return true;

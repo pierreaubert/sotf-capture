@@ -25,7 +25,7 @@ fn measurement_output_config_accepts_pipewire_s24() {
         96_000,
     )];
 
-    let selected = choose_measurement_output_config(&configs, 6, 96_000)
+    let selected = choose_measurement_output_config(&configs, 6, 96_000, None)
         .expect("S24_3LE-style output config should be selectable");
 
     assert_eq!(selected.channels, 6);
@@ -58,7 +58,7 @@ fn measurement_config_prefers_float_then_24_bit_integer() {
         supported_stream_config(cpal::SampleFormat::F32, 2, 48_000, 48_000),
     ];
 
-    let selected = choose_measurement_output_config(&configs, 2, 48_000)
+    let selected = choose_measurement_output_config(&configs, 2, 48_000, None)
         .expect("output config should be selectable");
 
     assert_eq!(selected.channels, 2);
@@ -72,9 +72,34 @@ fn measurement_config_prefers_24_bit_integer_over_16_bit() {
         supported_stream_config(cpal::SampleFormat::I24, 2, 48_000, 48_000),
     ];
 
-    let selected = choose_measurement_output_config(&configs, 2, 48_000)
+    let selected = choose_measurement_output_config(&configs, 2, 48_000, None)
         .expect("output config should be selectable");
 
     assert_eq!(selected.channels, 2);
     assert_eq!(selected.sample_format, cpal::SampleFormat::I24);
+}
+
+#[test]
+fn measurement_config_opens_at_preferred_width_not_narrowest() {
+    // Software-PCM shape: every width from 1 is offered. Without the
+    // preference the narrowest sufficient width won and PipeWire
+    // reassigned positions by count (sotf#258).
+    let configs: Vec<_> = (1..=8)
+        .map(|ch| supported_stream_config(cpal::SampleFormat::F32, ch, 48_000, 48_000))
+        .collect();
+
+    let selected = choose_measurement_output_config(&configs, 1, 48_000, Some(8))
+        .expect("preferred width should be selectable");
+    assert_eq!(selected.channels, 8);
+
+    // A preferred width below the minimum cannot truncate the stream.
+    let selected = choose_measurement_output_config(&configs, 6, 48_000, Some(2))
+        .expect("smallest sufficient width should be selectable");
+    assert_eq!(selected.channels, 6);
+
+    // Without a preference the historical narrowest choice remains
+    // (native hardware exposes a single fixed width anyway).
+    let selected = choose_measurement_output_config(&configs, 3, 48_000, None)
+        .expect("config should be selectable");
+    assert_eq!(selected.channels, 3);
 }

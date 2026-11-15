@@ -39,6 +39,18 @@ pub trait SweepPlayback {
         sweep_rate: u32,
     ) -> Result<(), String>;
 
+    /// Declare the stream width channel indices must be interpreted
+    /// against (the layout/sink width), when the caller knows it.
+    ///
+    /// Backends must not open a stream narrower than this width just
+    /// because the highest routed index fits in fewer channels: on
+    /// ALSA/PipeWire a narrow stream gets its channel positions
+    /// reassigned by count and remixed, silently corrupting routing
+    /// (sotf#258). `None` restores the backend default (device default
+    /// width where meaningful, else the narrowest sufficient width).
+    /// The default implementation ignores the hint (fake backends).
+    fn set_stream_width(&mut self, _width: Option<u16>) {}
+
     /// Pump backend events; true once the stimulus fully played.
     fn is_finished(&mut self) -> bool;
 
@@ -111,6 +123,7 @@ pub struct CpalPlayback {
     total_frames: usize,
     failed: Arc<AtomicBool>,
     presentation: Option<Arc<super::presentation::PresentationClock>>,
+    stream_width: Option<u16>,
 }
 
 #[cfg(feature = "capture-io")]
@@ -217,15 +230,35 @@ impl SweepPlayback for CpalPlayback {
             .map_err(|e| e.to_string())?
             .collect();
         let min_channels = channel.checked_add(1).ok_or("output channel overflow")?;
-        let selected =
-            super::choose::choose_measurement_output_config(&supported, min_channels, sweep_rate)
-                .or_else(|_| {
-                super::choose::choose_measurement_output_config(
-                    &supported,
-                    min_channels,
-                    default_config.sample_rate(),
-                )
-            })?;
+        // Never open narrower than the width indices are meant
+        // against: the caller's declared layout width, else the
+        // device default width (the sink width on server PCMs).
+        let preferred_channels = Some(self.stream_width.unwrap_or(default_config.channels()));
+        let selected = super::choose::choose_measurement_output_config(
+            &supported,
+            min_channels,
+            sweep_rate,
+            preferred_channels,
+        )
+        .or_else(|_| {
+            super::choose::choose_measurement_output_config(
+                &supported,
+                min_channels,
+                default_config.sample_rate(),
+                preferred_channels,
+            )
+        })?;
+        log::info!(
+            "[sotf-capture] output device id={:?} name={:?}: stream {}ch at {}Hz, routing to channel {}",
+            output_device.id().ok(),
+            output_device
+                .description()
+                .map(|d| d.name().to_string())
+                .unwrap_or_default(),
+            selected.channels,
+            selected.sample_rate,
+            channel,
+        );
         let hardware_channels = selected.channels as usize;
         let device_rate = selected.sample_rate;
         check_output_channel(channel, hardware_channels)?;
@@ -266,6 +299,10 @@ impl SweepPlayback for CpalPlayback {
         self.stream = Some(stream);
         self.presentation = Some(presentation);
         Ok(())
+    }
+
+    fn set_stream_width(&mut self, width: Option<u16>) {
+        self.stream_width = width;
     }
 
     fn is_finished(&mut self) -> bool {

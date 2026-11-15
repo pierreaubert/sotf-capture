@@ -646,6 +646,9 @@ fn run_probe(
     let results_path = output_dir.join(format!("{prefix}-probe-results.json"));
     let results = probe_channel_delays_with_recording(
         &send,
+        // CLI channel numbers are explicit stream indices; the layout
+        // width they are interpreted against is one past the highest.
+        send.iter().max().map(|max| max + 1),
         &names,
         sample_rate,
         probe_duration_ms,
@@ -736,6 +739,7 @@ fn run_bass_anchor(
     let results_path = output_dir.join(format!("{prefix}-bass-anchor-results.json"));
     let results = run_bass_anchor_with_recording(
         &send,
+        send.iter().max().map(|max| max + 1),
         &names,
         sample_rate,
         bass_freq_hz,

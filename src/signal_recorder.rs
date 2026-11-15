@@ -19,6 +19,8 @@ mod measurement;
 mod misc;
 #[cfg(feature = "capture-io")]
 pub mod multi_capture;
+#[cfg(all(target_os = "linux", target_env = "gnu", feature = "pipewire-io"))]
+mod pipewire_playback;
 mod playback;
 #[cfg(feature = "capture-io")]
 mod presentation;
@@ -49,6 +51,8 @@ pub use fake::{FakeAudioConfig, FakeAudioProfile, FakePlayback, FakeRecorder, Vi
 pub use generate::*;
 pub use level_meter::{CaptureLevelMeter, CaptureLevelSnapshot, GainAdvice, LevelZone};
 pub use misc::*;
+#[cfg(all(target_os = "linux", target_env = "gnu", feature = "pipewire-io"))]
+pub use pipewire_playback::{PipeWirePlayback, pipewire_backend_applies};
 pub use playback::*;
 #[cfg(feature = "capture-io")]
 pub use probe::*;

@@ -932,11 +932,11 @@ fn auxiliary_cancellation_registers_its_report_before_saving_terminal_status() {
         &output,
         &cancel,
         aux_manifest(&session),
-        |_, _, _, _, _, _, _, _, _, _, _| {
+        |_, _, _, _, _, _, _, _, _, _, _, _| {
             crate::capture_session::loss_evidence::fixture(&output, "capture-loss-probe.json");
             Err("cancelled".into())
         },
-        |_, _, _, _, _, _, _, _, _, _, _, _, _, _, _| panic!("anchor must not run"),
+        |_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _| panic!("anchor must not run"),
     )
     .unwrap_err();
     assert_eq!(error, "cancelled");
@@ -958,7 +958,18 @@ fn auxiliary_passes_journal_results_with_plan_routing() {
         &output,
         &cancel,
         aux_manifest(&session),
-        |channels, names, rate, duration, silence, _out, _input, _ch, wav, _level, _cancel| {
+        |channels,
+         _width,
+         names,
+         rate,
+         duration,
+         silence,
+         _out,
+         _input,
+         _ch,
+         wav,
+         _level,
+         _cancel| {
             let current = journal(&output);
             assert_eq!(current.status, RawCaptureStatus::Capturing);
             let checkpoint = current.checkpoint.as_ref().unwrap();
@@ -977,6 +988,7 @@ fn auxiliary_passes_journal_results_with_plan_routing() {
             Ok(canned_probe())
         },
         |channels,
+         _width,
          names,
          rate,
          freq,
@@ -1041,8 +1053,8 @@ fn auxiliary_failure_marks_the_session_failed() {
         &output,
         &cancel,
         aux_manifest(&session),
-        |_, _, _, _, _, _, _, _, _, _, _| Err("no probe tone".to_string()),
-        |_, _, _, _, _, _, _, _, _, _, _, _, _, _, _| Ok(canned_anchor()),
+        |_, _, _, _, _, _, _, _, _, _, _, _| Err("no probe tone".to_string()),
+        |_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _| Ok(canned_anchor()),
     )
     .unwrap_err();
     assert!(error.contains("no probe tone"), "{error}");
@@ -1062,8 +1074,8 @@ fn auxiliary_passes_honor_cancellation() {
         &output,
         &cancel,
         aux_manifest(&session),
-        |_, _, _, _, _, _, _, _, _, _, _| Ok(canned_probe()),
-        |_, _, _, _, _, _, _, _, _, _, _, _, _, _, _| Ok(canned_anchor()),
+        |_, _, _, _, _, _, _, _, _, _, _, _| Ok(canned_probe()),
+        |_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _| Ok(canned_anchor()),
     )
     .unwrap_err();
     assert_eq!(error, "cancelled");
@@ -1182,10 +1194,10 @@ fn sessions_without_auxiliary_sections_skip_the_runners() {
         &out,
         &cancel,
         aux_manifest(&session),
-        |_, _, _, _, _, _, _, _, _, _, _| -> Result<_, String> {
+        |_, _, _, _, _, _, _, _, _, _, _, _| -> Result<_, String> {
             unreachable!("probe must not run without a plan section")
         },
-        |_, _, _, _, _, _, _, _, _, _, _, _, _, _, _| -> Result<_, String> {
+        |_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _| -> Result<_, String> {
             unreachable!("anchor must not run without a plan section")
         },
     )

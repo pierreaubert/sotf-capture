@@ -337,3 +337,33 @@ fn merge_linux_device_groups_rejects_empty_group() {
     assert!(result.is_err());
     assert!(result.unwrap_err().contains("empty group"));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn alsa_card_dev_key_groups_name_and_number_spellings() {
+    use super::types::{alsa_card_dev_key, parse_alsa_cards};
+    let cards = parse_alsa_cards(
+        " 0 [Audio          ]: USB-Audio - USB Audio\n 1 [NVidia         ]: HDA-Intel - HDA NVidia\n",
+    );
+    // Same physical output under both cpal spellings -> one key.
+    assert_eq!(
+        alsa_card_dev_key("alsa:plughw:CARD=Audio,DEV=3", &cards),
+        Some("Audio:3".to_string())
+    );
+    assert_eq!(
+        alsa_card_dev_key("alsa:plughw:CARD=0,DEV=3", &cards),
+        Some("Audio:3".to_string())
+    );
+    // Different DEV on the same card -> different keys.
+    assert_eq!(
+        alsa_card_dev_key("alsa:hw:CARD=NVidia,DEV=9", &cards),
+        Some("NVidia:9".to_string())
+    );
+    assert_eq!(
+        alsa_card_dev_key("hw:1,9", &cards),
+        Some("NVidia:9".to_string())
+    );
+    // Non-card PCMs have no card key.
+    assert_eq!(alsa_card_dev_key("alsa:pipewire", &cards), None);
+    assert_eq!(alsa_card_dev_key("alsa:default", &cards), None);
+}

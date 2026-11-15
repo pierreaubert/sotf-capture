@@ -212,6 +212,11 @@ pub struct MultiCaptureRequest {
     pub output_device: String,
     /// Physical output channel; all other channels are silent.
     pub output_channel: u16,
+    /// Stream width the output indices are interpreted against, when
+    /// known (layout/sink width). `None` lets the backend use the
+    /// device default width. Never open narrower than this just
+    /// because the highest routed index fits (sotf#258).
+    pub output_stream_width: Option<u16>,
     /// Sorted, nonoverlapping output overrides (at most 16), e.g. timing chirps.
     pub output_overrides: Vec<CaptureOutputSegment>,
     /// Required nominal rate on every stream; there is no rate fallback.
@@ -284,6 +289,7 @@ pub(super) struct MeasurementInputConfig {
 #[cfg(feature = "capture-io")]
 pub(super) fn play_per_channel_and_record_mono(
     channel_indices: &[u16],
+    output_stream_width: Option<u16>,
     sample_rate: u32,
     signal: &[f32],
     silence_duration_ms: f32,
@@ -370,11 +376,20 @@ pub(super) fn play_per_channel_and_record_mono(
         ));
     }
     let hardware_channels = max_target_channel + 1;
+    // Open at the caller's layout width when declared, else the
+    // device default width: opening at max_target+1 lets ALSA/
+    // PipeWire reassign positions by stream width (sotf#258).
+    let preferred_channels = Some(output_stream_width.unwrap_or_else(|| {
+        output_device
+            .default_output_config()
+            .map_or(2, |cfg| cfg.channels())
+    }));
     let output_config = choose_measurement_output_config(
         &supported_output_configs,
         u16::try_from(hardware_channels)
             .map_err(|_| "hardware output channel count exceeds u16".to_string())?,
         sample_rate,
+        preferred_channels,
     )?;
     let playback_channels = output_config.channels as usize;
 

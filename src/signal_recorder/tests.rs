@@ -3031,8 +3031,25 @@ fn actionable_capture_error_maps_busy_device() {
         &"ALSA: Device or resource busy",
     );
     assert!(msg.contains("busy"), "{msg}");
-    assert!(msg.contains("close other apps"), "{msg}");
+    // Wording depends on whether PipeWire is active on the test host;
+    // both spellings are asserted deterministically below.
+    assert!(
+        msg.contains("close other apps") || msg.contains("PipeWire owns"),
+        "{msg}"
+    );
     assert!(msg.contains("Device or resource busy"), "{msg}");
+}
+
+#[test]
+fn busy_device_advice_names_pipewire_remedy() {
+    assert!(
+        super::misc::busy_device_advice(true).contains("Select the PipeWire"),
+        "pipewire wording must name the remedy"
+    );
+    assert!(
+        super::misc::busy_device_advice(false).contains("close other apps"),
+        "generic wording"
+    );
 }
 
 #[test]

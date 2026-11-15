@@ -131,6 +131,7 @@ pub(super) fn gen_schroeder_narrowband_probe(
 #[cfg(feature = "capture-io")]
 pub fn probe_channel_delays(
     channel_indices: &[u16],
+    output_stream_width: Option<u16>,
     channel_names: &[String],
     sample_rate: u32,
     probe_duration_ms: f32,
@@ -142,6 +143,7 @@ pub fn probe_channel_delays(
     // Thin wrapper around the shared core — drops the recorded audio.
     let (results, _recorded, _input_sr) = probe_channel_delays_core(
         channel_indices,
+        output_stream_width,
         channel_names,
         sample_rate,
         probe_duration_ms,
@@ -194,6 +196,7 @@ pub fn probe_channel_delays(
 #[cfg(feature = "capture-io")]
 pub fn probe_channel_delays_with_recording(
     channel_indices: &[u16],
+    output_stream_width: Option<u16>,
     channel_names: &[String],
     sample_rate: u32,
     probe_duration_ms: f32,
@@ -207,6 +210,7 @@ pub fn probe_channel_delays_with_recording(
 ) -> Result<ProbeDelayResults, String> {
     let (results, recorded, input_sr) = probe_channel_delays_core(
         channel_indices,
+        output_stream_width,
         channel_names,
         sample_rate,
         probe_duration_ms,
@@ -269,6 +273,7 @@ pub fn probe_channel_delays_with_recording(
 #[cfg(feature = "capture-io")]
 fn probe_channel_delays_core(
     channel_indices: &[u16],
+    output_stream_width: Option<u16>,
     channel_names: &[String],
     sample_rate: u32,
     probe_duration_ms: f32,
@@ -317,6 +322,7 @@ fn probe_channel_delays_core(
     // WAV loading, and the recording stability loop.
     let capture = play_per_channel_and_record_mono(
         channel_indices,
+        output_stream_width,
         sample_rate,
         &probe,
         silence_duration_ms,
