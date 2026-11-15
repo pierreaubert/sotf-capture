@@ -1,4 +1,6 @@
-use super::classify::{DeviceClass, classify_device, pcm_role_rank};
+#[cfg(target_os = "linux")]
+use super::classify::pcm_role_rank;
+use super::classify::{DeviceClass, classify_device};
 use super::device::device_matches;
 use super::misc::format_to_string;
 use cpal::traits::{DeviceTrait, HostTrait};
