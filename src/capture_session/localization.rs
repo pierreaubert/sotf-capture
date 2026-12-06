@@ -734,27 +734,46 @@ fn hf_energy_fraction(signal: &[f32], cutoff_hz: f64, rate: f64) -> Option<f64> 
 
 /// Filter one signal with the arrival bandpass, same length out.
 ///
-/// Direct-form convolution centered on each sample; edge transients
-/// stay within half the filter length of the ends, far from arrivals.
+/// Exact linear convolution via FFT (`O(N log N)` instead of `O(N * M)` scalar
+/// MACs for 257–1025-tap FIRs), centered on each sample so zero-phase alignment
+/// matches direct-form convolution to floating-point precision.
 #[expect(
     clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    reason = "Convolution indices stay within the bounded signal; conversions round-trip exactly."
+    clippy::cast_precision_loss,
+    reason = "FFT length normalizes f64 inverse transform and returns f32 audio samples."
 )]
 fn apply_arrival_bandpass(signal: &[f32], taps: &[f64]) -> Vec<f32> {
+    use rustfft::{FftPlanner, num_complex::Complex};
+
+    if signal.is_empty() || taps.is_empty() {
+        return vec![0.0; signal.len()];
+    }
     let pad = taps.len() / 2;
-    (0..signal.len())
-        .map(|n| {
-            let mut acc = 0.0;
-            for (k, tap) in taps.iter().enumerate() {
-                let index = n as isize + k as isize - pad as isize;
-                if index >= 0 && (index as usize) < signal.len() {
-                    acc += f64::from(signal[index as usize]) * tap;
-                }
-            }
-            acc as f32
-        })
+    let fft_len = (signal.len() + taps.len() - 1).next_power_of_two();
+    let mut planner = FftPlanner::<f64>::new();
+    let fwd = planner.plan_fft_forward(fft_len);
+    let inv = planner.plan_fft_inverse(fft_len);
+
+    let mut sig_buf = vec![Complex::new(0.0_f64, 0.0); fft_len];
+    for (dst, &src) in sig_buf.iter_mut().zip(signal.iter()) {
+        dst.re = f64::from(src);
+    }
+    let mut tap_buf = vec![Complex::new(0.0_f64, 0.0); fft_len];
+    for (dst, &t) in tap_buf.iter_mut().zip(taps.iter()) {
+        dst.re = t;
+    }
+
+    fwd.process(&mut sig_buf);
+    fwd.process(&mut tap_buf);
+    for (s, t) in sig_buf.iter_mut().zip(tap_buf.iter()) {
+        *s *= *t;
+    }
+    inv.process(&mut sig_buf);
+
+    let scale = 1.0 / fft_len as f64;
+    sig_buf[pad..pad + signal.len()]
+        .iter()
+        .map(|c| (c.re * scale) as f32)
         .collect()
 }
 
