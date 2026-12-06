@@ -91,48 +91,41 @@ impl CaptureLevelSnapshot {
 /// realtime audio callback.
 #[derive(Debug)]
 pub struct CaptureLevelMeter {
-    rms_dbfs_bits: AtomicU32,
-    peak_dbfs_bits: AtomicU32,
-    peak_hold_dbfs_bits: AtomicU32,
-    max_rms_dbfs_bits: AtomicU32,
+    /// Positive IEEE-754 `f32` bit patterns of linear mean-square (`rms^2`)
+    /// and peak amplitudes (`0` = no non-zero signal observed yet).
+    /// Storing linear values lets the realtime audio callback avoid `sqrt()`
+    /// and `log10()` and update peak/RMS holds with a single `fetch_max`.
+    rms_sq_bits: AtomicU32,
+    peak_lin_bits: AtomicU32,
+    peak_hold_lin_bits: AtomicU32,
+    max_rms_sq_bits: AtomicU32,
     clipped_samples: AtomicU64,
     blocks: AtomicU64,
 }
 
-const NONE_BITS: u32 = u32::MAX;
+const ZERO_BITS: u32 = 0;
 
-fn encode(level_dbfs: f32) -> u32 {
-    if level_dbfs.is_finite() {
-        level_dbfs.to_bits()
+fn encode_positive(value: f32) -> u32 {
+    if value > 0.0 && value.is_finite() {
+        value.to_bits()
     } else {
-        NONE_BITS
+        ZERO_BITS
     }
 }
 
-fn decode(bits: u32) -> Option<f32> {
-    if bits == NONE_BITS {
+fn decode_peak_dbfs(bits: u32) -> Option<f32> {
+    if bits == ZERO_BITS {
         None
     } else {
-        Some(f32::from_bits(bits))
+        Some(20.0 * f32::from_bits(bits).log10())
     }
 }
 
-fn store_max(bits: &AtomicU32, value_dbfs: f32) {
-    let mut current = bits.load(Ordering::Relaxed);
-    loop {
-        let current_value = decode(current).unwrap_or(f32::NEG_INFINITY);
-        if value_dbfs <= current_value {
-            return;
-        }
-        match bits.compare_exchange_weak(
-            current,
-            encode(value_dbfs),
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return,
-            Err(observed) => current = observed,
-        }
+fn decode_rms_sq_dbfs(bits: u32) -> Option<f32> {
+    if bits == ZERO_BITS {
+        None
+    } else {
+        Some(10.0 * f32::from_bits(bits).log10())
     }
 }
 
@@ -147,10 +140,10 @@ impl CaptureLevelMeter {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            rms_dbfs_bits: AtomicU32::new(NONE_BITS),
-            peak_dbfs_bits: AtomicU32::new(NONE_BITS),
-            peak_hold_dbfs_bits: AtomicU32::new(NONE_BITS),
-            max_rms_dbfs_bits: AtomicU32::new(NONE_BITS),
+            rms_sq_bits: AtomicU32::new(ZERO_BITS),
+            peak_lin_bits: AtomicU32::new(ZERO_BITS),
+            peak_hold_lin_bits: AtomicU32::new(ZERO_BITS),
+            max_rms_sq_bits: AtomicU32::new(ZERO_BITS),
             clipped_samples: AtomicU64::new(0),
             blocks: AtomicU64::new(0),
         }
@@ -158,10 +151,10 @@ impl CaptureLevelMeter {
 
     /// Forget every observed block (start of a new take).
     pub fn reset(&self) {
-        self.rms_dbfs_bits.store(NONE_BITS, Ordering::Relaxed);
-        self.peak_dbfs_bits.store(NONE_BITS, Ordering::Relaxed);
-        self.peak_hold_dbfs_bits.store(NONE_BITS, Ordering::Relaxed);
-        self.max_rms_dbfs_bits.store(NONE_BITS, Ordering::Relaxed);
+        self.rms_sq_bits.store(ZERO_BITS, Ordering::Relaxed);
+        self.peak_lin_bits.store(ZERO_BITS, Ordering::Relaxed);
+        self.peak_hold_lin_bits.store(ZERO_BITS, Ordering::Relaxed);
+        self.max_rms_sq_bits.store(ZERO_BITS, Ordering::Relaxed);
         self.clipped_samples.store(0, Ordering::Relaxed);
         self.blocks.store(0, Ordering::Relaxed);
     }
@@ -203,7 +196,7 @@ impl CaptureLevelMeter {
             return;
         }
         let frames = data.len() / hardware_channels;
-        let mut max_rms = 0.0f32;
+        let mut max_rms_sq = 0.0f32;
         let mut max_peak = 0.0f32;
         let mut clipped = 0u64;
         for &channel in selected_channels {
@@ -227,9 +220,9 @@ impl CaptureLevelMeter {
                 }
                 sum_sq += f64::from(sample) * f64::from(sample);
             }
-            let rms = (sum_sq / frames as f64).sqrt() as f32;
-            if rms > max_rms {
-                max_rms = rms;
+            let rms_sq = (sum_sq / frames as f64) as f32;
+            if rms_sq > max_rms_sq {
+                max_rms_sq = rms_sq;
             }
             if peak > max_peak {
                 max_peak = peak;
@@ -238,22 +231,15 @@ impl CaptureLevelMeter {
         if clipped > 0 {
             self.clipped_samples.fetch_add(clipped, Ordering::Relaxed);
         }
-        let rms_dbfs = if max_rms > 0.0 {
-            20.0 * max_rms.log10()
-        } else {
-            f32::NEG_INFINITY
-        };
-        let peak_dbfs = if max_peak > 0.0 {
-            20.0 * max_peak.log10()
-        } else {
-            f32::NEG_INFINITY
-        };
-        self.rms_dbfs_bits
-            .store(encode(rms_dbfs), Ordering::Relaxed);
-        self.peak_dbfs_bits
-            .store(encode(peak_dbfs), Ordering::Relaxed);
-        store_max(&self.peak_hold_dbfs_bits, peak_dbfs);
-        store_max(&self.max_rms_dbfs_bits, rms_dbfs);
+        let rms_sq_bits = encode_positive(max_rms_sq);
+        let peak_bits = encode_positive(max_peak);
+        self.rms_sq_bits.store(rms_sq_bits, Ordering::Relaxed);
+        self.peak_lin_bits.store(peak_bits, Ordering::Relaxed);
+        // Positive IEEE-754 f32 values are strictly order-preserving as u32.
+        self.peak_hold_lin_bits
+            .fetch_max(peak_bits, Ordering::Relaxed);
+        self.max_rms_sq_bits
+            .fetch_max(rms_sq_bits, Ordering::Relaxed);
         self.blocks.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -283,23 +269,15 @@ impl CaptureLevelMeter {
         if clipped > 0 {
             self.clipped_samples.fetch_add(clipped, Ordering::Relaxed);
         }
-        let rms = (sum_sq / frames as f64).sqrt() as f32;
-        let rms_dbfs = if rms > 0.0 {
-            20.0 * rms.log10()
-        } else {
-            f32::NEG_INFINITY
-        };
-        let peak_dbfs = if peak > 0.0 {
-            20.0 * peak.log10()
-        } else {
-            f32::NEG_INFINITY
-        };
-        self.rms_dbfs_bits
-            .store(encode(rms_dbfs), Ordering::Relaxed);
-        self.peak_dbfs_bits
-            .store(encode(peak_dbfs), Ordering::Relaxed);
-        store_max(&self.peak_hold_dbfs_bits, peak_dbfs);
-        store_max(&self.max_rms_dbfs_bits, rms_dbfs);
+        let rms_sq = (sum_sq / frames as f64) as f32;
+        let rms_sq_bits = encode_positive(rms_sq);
+        let peak_bits = encode_positive(peak);
+        self.rms_sq_bits.store(rms_sq_bits, Ordering::Relaxed);
+        self.peak_lin_bits.store(peak_bits, Ordering::Relaxed);
+        self.peak_hold_lin_bits
+            .fetch_max(peak_bits, Ordering::Relaxed);
+        self.max_rms_sq_bits
+            .fetch_max(rms_sq_bits, Ordering::Relaxed);
         self.blocks.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -307,12 +285,12 @@ impl CaptureLevelMeter {
     #[must_use]
     pub fn snapshot(&self) -> CaptureLevelSnapshot {
         let clipped_samples = self.clipped_samples.load(Ordering::Relaxed);
-        let peak_dbfs = decode(self.peak_dbfs_bits.load(Ordering::Relaxed));
+        let peak_dbfs = decode_peak_dbfs(self.peak_lin_bits.load(Ordering::Relaxed));
         CaptureLevelSnapshot {
-            rms_dbfs: decode(self.rms_dbfs_bits.load(Ordering::Relaxed)),
+            rms_dbfs: decode_rms_sq_dbfs(self.rms_sq_bits.load(Ordering::Relaxed)),
             peak_dbfs,
-            peak_hold_dbfs: decode(self.peak_hold_dbfs_bits.load(Ordering::Relaxed)),
-            max_rms_dbfs: decode(self.max_rms_dbfs_bits.load(Ordering::Relaxed)),
+            peak_hold_dbfs: decode_peak_dbfs(self.peak_hold_lin_bits.load(Ordering::Relaxed)),
+            max_rms_dbfs: decode_rms_sq_dbfs(self.max_rms_sq_bits.load(Ordering::Relaxed)),
             clipped_samples,
             zone: CaptureLevelSnapshot::zone_for(peak_dbfs, clipped_samples),
         }
