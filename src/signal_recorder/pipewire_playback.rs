@@ -28,15 +28,22 @@ use std::sync::mpsc::SyncSender;
 /// index `i` at any width is position `ALSA_SPA_POSITIONS[i]`.
 /// Values: FL=3 FR=4 RL=12 RR=13 FC=5 LFE=6 SL=7 SR=8.
 const ALSA_SPA_POSITIONS: [u32; 8] = [3, 4, 12, 13, 5, 6, 7, 8];
+/// `SPA_AUDIO_CHANNEL_START_Aux` (`0x1000` in `spa/param/audio/raw.h`) for
+/// stream channels beyond the 8 standard surround positions so wide streams
+/// (`> 8` channels) do not collide onto `FL..SR`.
+const SPA_AUDIO_CHANNEL_START_AUX: u32 = 0x1000;
 
 struct StreamData {
     signal: Vec<f32>,
     cursor: usize,
+    /// Silence frames fed after `cursor >= signal.len()` so PipeWire's graph,
+    /// resampler, and sink buffers physically present the final stimulus frame
+    /// before `finished` is signalled.
+    drain_frames_remaining: usize,
     channels: usize,
     route: usize,
     rendered: Arc<std::sync::atomic::AtomicUsize>,
     finished: Arc<AtomicBool>,
-    process_calls: u64,
 }
 
 enum ThreadCommand {
@@ -213,11 +220,14 @@ fn run_pipewire_thread(
     let data = StreamData {
         signal: stimulus,
         cursor: 0,
+        // Feed 500 ms of post-stimulus silence through the PipeWire graph so
+        // buffered quanta and downstream DSP/ALSA sink latency drain cleanly
+        // before signalling completion.
+        drain_frames_remaining: (sample_rate as usize / 2).max(1024),
         channels: usize::from(width),
         route: usize::from(channel),
         rendered,
         finished: Arc::clone(&finished),
-        process_calls: 0,
     };
     let failed_clone = Arc::clone(&failed);
     let listener = stream
@@ -245,16 +255,7 @@ fn run_pipewire_thread(
             };
             let stride = std::mem::size_of::<f32>() * data.channels;
             let n_frames = slice.len() / stride;
-            data.process_calls += 1;
-            if data.process_calls <= 3 {
-                log::debug!(
-                    "[sotf-capture] PipeWire process #{}: buffer {} frames ({} bytes)",
-                    data.process_calls,
-                    n_frames,
-                    slice.len()
-                );
-            }
-            let mut written = 0_usize;
+            let mut silence_frames = 0_usize;
             for frame in slice[..n_frames * stride].chunks_exact_mut(stride) {
                 frame.fill(0);
                 if data.cursor < data.signal.len() {
@@ -262,14 +263,18 @@ fn run_pipewire_thread(
                     let start = data.route * std::mem::size_of::<f32>();
                     frame[start..start + 4].copy_from_slice(&sample.to_le_bytes());
                     data.cursor += 1;
-                    written += 1;
+                } else {
+                    silence_frames += 1;
                 }
             }
             data.rendered.store(data.cursor, Ordering::Relaxed);
             if data.cursor >= data.signal.len() {
-                data.finished.store(true, Ordering::Release);
+                data.drain_frames_remaining =
+                    data.drain_frames_remaining.saturating_sub(silence_frames);
+                if data.drain_frames_remaining == 0 {
+                    data.finished.store(true, Ordering::Release);
+                }
             }
-            let _ = written;
             let chunk = chunk_data.chunk_mut();
             *chunk.offset_mut() = 0;
             *chunk.stride_mut() = stride as i32;
@@ -282,12 +287,12 @@ fn run_pipewire_thread(
     };
 
     let mut position = [0_u32; 64];
-    for (slot, spa_channel) in position
-        .iter_mut()
-        .zip(ALSA_SPA_POSITIONS.iter().cycle())
-        .take(usize::from(width))
-    {
-        *slot = *spa_channel;
+    for (i, slot) in position.iter_mut().enumerate().take(usize::from(width)) {
+        *slot = if i < ALSA_SPA_POSITIONS.len() {
+            ALSA_SPA_POSITIONS[i]
+        } else {
+            SPA_AUDIO_CHANNEL_START_AUX + (i - ALSA_SPA_POSITIONS.len()) as u32
+        };
     }
     let mut audio_info = libspa::param::audio::AudioInfoRaw::new();
     audio_info.set_format(libspa::param::audio::AudioFormat::F32LE);
@@ -469,7 +474,7 @@ pub fn pipewire_backend_applies(device_name: Option<&str>) -> bool {
     use crate::devices::DeviceClass;
     match device_name {
         Some(name) => matches!(
-            crate::devices::classify_device(name, None),
+            crate::devices::classify_device(name, Some(name)),
             DeviceClass::Server | DeviceClass::Virtual
         ),
         None => crate::devices::is_pipewire(),
