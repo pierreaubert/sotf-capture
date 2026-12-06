@@ -176,19 +176,33 @@ pub(super) fn write_phase(
     if rows < 2 {
         return Err("phase response has too few calibrated bins".into());
     }
+    // Crop the periodic circular deconvolution IR to the causal post-sweep
+    // decay span so wrapped negative-lag Farina harmonic distortion impulses
+    // at the tail of the FFT buffer cannot corrupt STI or bloat IR artifacts.
+    let causal_span = layout
+        .end_chirp_offset
+        .saturating_sub(layout.sweep_offset)
+        .saturating_sub(layout.sweep_samples);
+    let causal_len = if causal_span > 0 {
+        causal_span.min(response.impulse_response.len())
+    } else {
+        response.impulse_response.len()
+    };
+    let causal_ir = &response.impulse_response[..causal_len];
+
     let impulse_csv_file = format!("take-{index:03}-ir.csv");
     let artifacts = CapturePhaseArtifacts {
         response_file: format!("take-{index:03}-phase.csv"),
         impulse_file: format!("take-{index:03}-ir.json"),
         impulse_csv_file: Some(impulse_csv_file.clone()),
-        sti: take_sti(&response.impulse_response, plan.sample_rate_hz),
+        sti: take_sti(causal_ir, plan.sample_rate_hz),
         coherence_file,
         timing_limit_hz: (25_000.0 / residual_us).min(high_hz),
         low_hz,
         high_hz,
     };
     let mut ir_csv = String::from("time_ms,amplitude\n");
-    for (n, sample) in response.impulse_response.iter().enumerate() {
+    for (n, sample) in causal_ir.iter().enumerate() {
         writeln!(
             ir_csv,
             "{},{}",
@@ -204,8 +218,9 @@ pub(super) fn write_phase(
         "high_hz": high_hz,
         "timing_limit_hz": artifacts.timing_limit_hz,
         "microphone_phase_calibrated": false,
-        "periodic_band_limited": true,
-        "samples": response.impulse_response,
+        "periodic_band_limited": false,
+        "causal_cropped": true,
+        "samples": causal_ir,
     });
     std::fs::write(output.join(&artifacts.response_file), csv).map_err(|e| e.to_string())?;
     std::fs::write(

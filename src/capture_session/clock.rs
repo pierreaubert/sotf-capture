@@ -286,10 +286,27 @@ pub(crate) fn fit_capture_clock(
                     "{}:{}",
                     take.output_device_id, emitter.output_channel
                 ));
-                provenance.magnitude_only_reason = match provenance.residual_uncertainty_us {
-                    Some(bound) if (0.0..COHERENT_TIMING_LIMIT_US).contains(&bound) => None,
+                // Gate coherent eligibility on the differential marker fit
+                // (`marker_bound < COHERENT_TIMING_LIMIT_US`) and a positive
+                // total uncertainty whose 9-degree bandwidth (`25_000 / bound`)
+                // still covers at least `plan.sweep.start_hz`. Static survey
+                // geometry uncertainty narrows `timing_limit_hz` honestly
+                // without discarding low-frequency / crossover phase.
+                let min_usable_hz = manifest.plan.sweep.start_hz.max(1.0);
+                provenance.magnitude_only_reason = match (
+                    provenance.marker_uncertainty_us,
+                    provenance.residual_uncertainty_us,
+                ) {
+                    (Some(marker), Some(total))
+                        if (0.0..COHERENT_TIMING_LIMIT_US).contains(&marker)
+                            && total.is_finite()
+                            && total > 0.0
+                            && (25_000.0 / total) >= min_usable_hz =>
+                    {
+                        None
+                    }
                     _ => Some(format!(
-                        "timing uncertainty is unavailable or exceeds {COHERENT_TIMING_LIMIT_US} us"
+                        "timing uncertainty is unavailable or exceeds coherent bandwidth limit ({COHERENT_TIMING_LIMIT_US} us marker / {min_usable_hz:.0} Hz sweep start)"
                     )),
                 };
             }

@@ -674,10 +674,21 @@ pub fn process_capture_session_with_options(
             output_directory,
             index,
         );
+        // Export common-reference phase/IR whenever the clock fit is coherent,
+        // the capture did not clip, and at least one octave band has valid SNR.
+        // Do not block phase export merely because a speaker rolls off below
+        // 30 dB SNR in an out-of-passband octave (e.g. subwoofers >200 Hz or
+        // bookshelves <40 Hz); downstream `RoomEQ` enforces its own per-band
+        // quality gate.
+        let has_usable_band_snr = analysis
+            .frequency_snr
+            .iter()
+            .any(|band| band.snr_db.is_some_and(f64::is_finite));
         if corrected.provenance.basis == super::CaptureClockBasis::FixedAcousticReference
             && corrected.provenance.magnitude_only_reason.is_none()
-            && analysis.issues.is_empty()
-            && !analysis.frequency_snr.is_empty()
+            && analysis.clipped_samples == 0
+            && analysis.magnitude_file.is_some()
+            && has_usable_band_snr
             && let (Some(samples), Some(residual_us)) = (
                 corrected.samples.as_deref(),
                 corrected.provenance.residual_uncertainty_us,
