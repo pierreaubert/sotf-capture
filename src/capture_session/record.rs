@@ -773,6 +773,7 @@ fn record_with<R: SessionResult>(
                             .into(),
                     );
                 }
+                let mut group_takes = Vec::with_capacity(session.plan().microphones.len());
                 for (mic_index, (mic, samples)) in session
                     .plan()
                     .microphones
@@ -785,7 +786,7 @@ fn record_with<R: SessionResult>(
                         "repeat-{repeat_index:02}-source-{source_index:02}-mic-{mic_index:02}-raw.wav"
                     );
                     samples.save(&output_directory.join(&wav_file), captured.sample_rate_hz)?;
-                    manifest.takes.push(RawCaptureTake {
+                    group_takes.push(RawCaptureTake {
                         take_id: stable_take_id(&source.id, &mic.id, repeat_index),
                         repeat_index,
                         device_id: captured.input_device_ids[mic_index].clone(),
@@ -800,13 +801,13 @@ fn record_with<R: SessionResult>(
                         clipped_samples: samples.clipped_samples,
                     });
                 }
-                if let Some(loopback) = loopback_index {
+                let group_loopback = if let Some(loopback) = loopback_index {
                     let samples = &mut captured.recordings[loopback];
                     let wav_file = format!(
                         "repeat-{repeat_index:02}-source-{source_index:02}-loopback-raw.wav"
                     );
                     samples.save(&output_directory.join(&wav_file), captured.sample_rate_hz)?;
-                    manifest.loopback_files.push(CaptureLoopbackTake {
+                    Some(CaptureLoopbackTake {
                         repeat_index,
                         source_id: source.id.clone(),
                         wav_file,
@@ -815,7 +816,13 @@ fn record_with<R: SessionResult>(
                         input_sample_format: captured.input_sample_formats[loopback].clone(),
                         peak_amplitude: samples.peak_amplitude,
                         clipped_samples: samples.clipped_samples,
-                    });
+                    })
+                } else {
+                    None
+                };
+                manifest.takes.extend(group_takes);
+                if let Some(loopback_take) = group_loopback {
+                    manifest.loopback_files.push(loopback_take);
                 }
                 save_manifest(output_directory, &mut manifest)?;
             }

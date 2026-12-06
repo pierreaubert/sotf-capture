@@ -146,18 +146,16 @@ pub fn publish_capture_handoff(
             CaptureArtifactRole::SupportingEvidence,
         );
     }
-    let selected_take_ids = report.selected_take_ids.as_ref().map(|ids| {
-        ids.iter()
-            .map(String::as_str)
-            .collect::<std::collections::HashSet<_>>()
-    });
+    let selected_take_ids: std::collections::HashSet<&str> =
+        super::manifest::selected_takes(report)?
+            .into_values()
+            .map(|take| take.raw.take_id.as_str())
+            .collect();
     let mut takes = Vec::new();
     for processed in &report.takes {
         let source_id = &processed.raw.source_id;
         let mic_id = &processed.raw.microphone_id;
-        let is_selected = selected_take_ids
-            .as_ref()
-            .is_some_and(|ids| ids.contains(processed.raw.take_id.as_str()));
+        let is_selected = selected_take_ids.contains(processed.raw.take_id.as_str());
         let response_file = if is_selected {
             Some(projected_response_file(&configuration, source_id, mic_id)?)
         } else {

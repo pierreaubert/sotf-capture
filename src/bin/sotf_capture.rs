@@ -264,6 +264,24 @@ enum Command {
     },
 }
 
+fn install_ctrlc_cancel_flag(
+    context: &str,
+) -> Result<sotf_capture::signal_recorder::CancelFlag, String> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let handler_cancel = Arc::clone(&cancel);
+    ctrlc::set_handler(move || {
+        if handler_cancel.swap(true, Ordering::SeqCst) {
+            std::process::exit(130);
+        }
+        eprintln!("sotf-capture: cancelling (press Ctrl-C again to force exit)...");
+    })
+    .map_err(|error| format!("cannot install {context} cancellation handler: {error}"))?;
+    Ok(cancel)
+}
+
 fn validated_amp(amp: Option<f32>, flag: &str) -> Result<f32, String> {
     let amp = amp.unwrap_or(0.5);
     if !amp.is_finite() || amp <= 0.0 || amp > 1.0 {
@@ -353,6 +371,7 @@ fn record_signal(
     mls_order: Option<u8>,
     microphone_compensation: Option<String>,
     mic_calibration_map: HashMap<usize, String>,
+    cancel: Option<sotf_capture::signal_recorder::CancelFlag>,
     json: bool,
 ) -> Result<(), String> {
     use sotf_capture::recording_helpers::take_verdict_text;
@@ -456,8 +475,15 @@ fn record_signal(
             math_audio_dsp::analysis::MicrophoneCompensation::from_file(std::path::Path::new(path))?;
     }
     let prepared_signal = prepare_measurement_signal(signal_type, &params, duration, sample_rate)?;
+    playback.set_stream_width(send_to_channels.iter().max().map(|max| max.saturating_add(1)));
 
     for (index, &send_ch) in send_to_channels.iter().enumerate() {
+        if cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Err("cancelled".into());
+        }
         let (wav_paths, csv_paths): (Vec<_>, Vec<_>) = record_from_channels
             .iter()
             .map(|&record_ch| {
@@ -496,7 +522,7 @@ fn record_signal(
             &mic_calibrations,
             (signal_type == SignalType::Sweep).then_some((start_freq, end_freq)),
             1,
-            None,
+            cancel.clone(),
         )?;
         for (mic_index, (&record_ch, capture)) in
             record_from_channels.iter().zip(&captures).enumerate()
@@ -529,7 +555,16 @@ fn record_signal(
             }
         }
         if index + 1 < send_to_channels.len() {
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while std::time::Instant::now() < deadline {
+                if cancel
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+                {
+                    return Err("cancelled".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
         }
     }
     Ok(())
@@ -628,6 +663,7 @@ fn run_probe(
     let prefix = name.unwrap_or_else(|| "probe".into());
     let wav_path = output_dir.join(format!("{prefix}-probe.wav"));
     let results_path = output_dir.join(format!("{prefix}-probe-results.json"));
+    let cancel = install_ctrlc_cancel_flag("probe")?;
     let results = probe_channel_delays_with_recording(
         &send,
         // CLI channel numbers are explicit stream indices; the layout
@@ -642,13 +678,11 @@ fn run_probe(
         record,
         &wav_path,
         signal_level_db,
-        None,
+        Some(cancel),
     )?;
-    std::fs::write(
-        &results_path,
-        serde_json::to_string_pretty(&results).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| format!("cannot write probe results: {e}"))?;
+    let results_json = serde_json::to_vec_pretty(&results).map_err(|e| e.to_string())?;
+    sotf_capture::recording_helpers::save_recording_session_json(&results_path, &results_json)
+        .map_err(|e| format!("cannot write probe results: {e}"))?;
     if json {
         println!(
             "{}",
@@ -721,6 +755,7 @@ fn run_bass_anchor(
     let prefix = name.unwrap_or_else(|| "bass-anchor".into());
     let wav_path = output_dir.join(format!("{prefix}-bass-anchor.wav"));
     let results_path = output_dir.join(format!("{prefix}-bass-anchor-results.json"));
+    let cancel = install_ctrlc_cancel_flag("bass-anchor")?;
     let results = run_bass_anchor_with_recording(
         &send,
         send.iter().max().map(|max| max + 1),
@@ -737,13 +772,11 @@ fn run_bass_anchor(
         loopback_from,
         &wav_path,
         signal_level_db,
-        None,
+        Some(cancel),
     )?;
-    std::fs::write(
-        &results_path,
-        serde_json::to_string_pretty(&results).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| format!("cannot write bass-anchor results: {e}"))?;
+    let results_json = serde_json::to_vec_pretty(&results).map_err(|e| e.to_string())?;
+    sotf_capture::recording_helpers::save_recording_session_json(&results_path, &results_json)
+        .map_err(|e| format!("cannot write bass-anchor results: {e}"))?;
     if json {
         println!(
             "{}",
@@ -839,18 +872,13 @@ fn plan_validate(plan_path: &std::path::Path) -> Result<(), String> {
 fn plan_record(plan_path: &std::path::Path, output: &std::path::Path) -> Result<(), String> {
     use sotf_capture::capture_session::CaptureSessionPlan;
     use sotf_capture::capture_session::record::record_capture_session;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     let json = std::fs::read_to_string(plan_path)
         .map_err(|e| format!("cannot read capture session: {e}"))?;
     let plan: CaptureSessionPlan =
         serde_json::from_str(&json).map_err(|e| format!("cannot parse capture session: {e}"))?;
     let session = plan.validate().map_err(|e| e.to_string())?;
-    let cancel = Arc::new(AtomicBool::new(false));
-    let handler_cancel = Arc::clone(&cancel);
-    ctrlc::set_handler(move || handler_cancel.store(true, Ordering::Relaxed))
-        .map_err(|e| format!("cannot install recording cancellation handler: {e}"))?;
+    let cancel = install_ctrlc_cancel_flag("recording")?;
     let plan_directory = plan_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -983,8 +1011,6 @@ fn run() -> Result<(), String> {
         } => {
             use sotf_capture::live_level::{LiveLevelConfig, stream_live_levels};
             use std::io::Write;
-            use std::sync::Arc;
-            use std::sync::atomic::{AtomicBool, Ordering};
             let config = LiveLevelConfig {
                 input_device,
                 input_channel,
@@ -993,11 +1019,7 @@ fn run() -> Result<(), String> {
                 duration_secs: duration,
             };
             config.validate()?;
-            let cancel = Arc::new(AtomicBool::new(false));
-            let handler_cancel = Arc::clone(&cancel);
-            ctrlc::set_handler(move || handler_cancel.store(true, Ordering::Relaxed)).map_err(
-                |error| format!("cannot install monitoring cancellation handler: {error}"),
-            )?;
+            let cancel = install_ctrlc_cancel_flag("monitoring")?;
             let mut output = std::io::stdout().lock();
             let summary = stream_live_levels(&config, &cancel, |frame| {
                 serde_json::to_writer(
@@ -1065,6 +1087,7 @@ fn run() -> Result<(), String> {
             mls_order,
             microphone_compensation,
             parse_mic_calibrations(&mic_calibrations)?,
+            Some(install_ctrlc_cancel_flag("capture")?),
             json,
         ),
         Command::Probe {
@@ -1254,6 +1277,7 @@ mod tests {
                 None,
                 None,
                 HashMap::new(),
+                None,
                 false,
             )
             .unwrap();

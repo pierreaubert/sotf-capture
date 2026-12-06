@@ -61,6 +61,17 @@ pub(crate) fn open_read(path: &Path) -> Result<File, String> {
     if !metadata.is_file() || metadata.file_type().is_symlink() {
         return Err("artifact must be a regular file".into());
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = file.as_raw_fd();
+        // SAFETY: `fd` is a valid open file descriptor owned by `file`.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags != -1 && (flags & libc::O_NONBLOCK) != 0 {
+            // SAFETY: clearing O_NONBLOCK on an already-verified regular file fd.
+            let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+        }
+    }
     Ok(file)
 }
 

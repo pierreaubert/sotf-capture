@@ -558,8 +558,9 @@ pub fn process_capture_session_with_options(
             return Err("transport evidence artifact filename collides".into());
         }
     }
-    std::fs::create_dir(output_directory)
+    let staged = crate::artifacts::StagedDirectory::new(output_directory)
         .map_err(|e| format!("cannot create new processed capture directory: {e}"))?;
+    let output_directory = staged.path();
     std::fs::write(
         output_directory.join("capture-raw.json"),
         &raw_journal_bytes,
@@ -780,6 +781,7 @@ pub fn process_capture_session_with_options(
             output_directory,
         )?;
     }
+    staged.publish()?;
     Ok(result)
 }
 

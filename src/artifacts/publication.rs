@@ -22,6 +22,14 @@ impl StagedDirectory {
     /// # Errors
     /// Returns an error if the destination exists or staging cannot be created.
     pub(crate) fn new(output: &Path) -> Result<Self, String> {
+        // Strip trailing path separators so `symlink_metadata` inspects a
+        // symlink destination itself rather than following it.
+        let normalized: PathBuf = output.components().collect();
+        let output = if normalized.as_os_str().is_empty() {
+            output
+        } else {
+            normalized.as_path()
+        };
         match std::fs::symlink_metadata(output) {
             Ok(_) => {
                 return Err(format!(
@@ -58,7 +66,10 @@ impl StagedDirectory {
     /// Returns an error if another writer created the destination or rename fails.
     pub(crate) fn publish(self) -> Result<(), String> {
         rename_directory(self.staging.path(), &self.output)
-            .map_err(|error| format!("cannot publish bundle: {error}"))
+            .map_err(|error| format!("cannot publish bundle: {error}"))?;
+        // Disarm the TempDir destructor now that the directory was renamed away.
+        let _ = self.staging.keep();
+        Ok(())
     }
 }
 
