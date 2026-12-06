@@ -241,6 +241,9 @@ pub struct CaptureLoopback {
     pub device: String,
     /// Zero-based channel within the selected input device.
     pub input_channel: u16,
+    /// Optional dedicated output channel driving the electrical loopback cable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_channel: Option<u16>,
 }
 
 /// Binaural head position for one CTC capture session.
@@ -571,6 +574,7 @@ impl CaptureSessionPlan {
         if let Some(loopback) = &self.loopback {
             if loopback.device.trim().is_empty()
                 || loopback.input_channel >= 64
+                || loopback.output_channel.is_some_and(|ch| ch >= 64)
                 || self.microphones.iter().any(|mic| {
                     mic.device == loopback.device && mic.input_channel == loopback.input_channel
                 })

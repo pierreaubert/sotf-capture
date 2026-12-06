@@ -539,6 +539,7 @@ fn ctc_assembly_crops_raw_takes_into_stereo_ears_loopback_and_reference() {
     manifest.plan.loopback = Some(CaptureLoopback {
         device: manifest.plan.microphones[0].device.clone(),
         input_channel: 7,
+        output_channel: None,
     });
     manifest.plan.ctc = Some(CaptureCtc {
         left_ear: manifest.plan.microphones[0].id.clone(),

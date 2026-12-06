@@ -36,6 +36,7 @@ fn session_plan_accepts_large_file_backed_takes_within_the_frame_limit() {
     plan.loopback = Some(crate::capture_session::CaptureLoopback {
         device: microphone.device,
         input_channel: 63,
+        output_channel: None,
     });
     plan.sweep.duration_secs = 200.0;
     assert!(plan.validate().is_ok());
@@ -530,6 +531,7 @@ fn bench_and_loopback_evidence_survive_source_mutation_and_bundle_moves() {
     plan.loopback = Some(crate::capture_session::CaptureLoopback {
         device: plan.microphones[0].device.clone(),
         input_channel: 7,
+        output_channel: None,
     });
     let bytes = br#"{"schema":"sotf-capture/localization-calibration","schema_version":1,"latency_samples_by_rate_hz":{"48000":0},"mic_bias_measured":true,"mic_bias_correction_m":0.004}"#;
     std::fs::write(root.path().join("bench.json"), bytes).unwrap();
@@ -865,6 +867,7 @@ fn aux_session() -> (
     plan.loopback = Some(crate::capture_session::CaptureLoopback {
         device: plan.microphones[0].device.clone(),
         input_channel: 7,
+        output_channel: None,
     });
     (root, plan.validate().unwrap())
 }
@@ -1097,6 +1100,7 @@ fn ctc_sessions_record_one_loopback_take_per_source() {
     plan.loopback = Some(crate::capture_session::CaptureLoopback {
         device: plan.microphones[0].device.clone(),
         input_channel: 7,
+        output_channel: None,
     });
     plan.ctc = Some(crate::capture_session::CaptureCtc {
         left_ear: plan.microphones[0].id.clone(),
@@ -1152,6 +1156,7 @@ fn declared_loopback_records_takes_without_ctc() {
     plan.loopback = Some(crate::capture_session::CaptureLoopback {
         device: plan.microphones[0].device.clone(),
         input_channel: 7,
+        output_channel: None,
     });
     assert!(plan.ctc.is_none());
     let session = plan.validate().unwrap();

@@ -123,11 +123,17 @@ fn analyze_source(
     let mut bounds = Vec::new();
     let mut low_hz: f64 = 300.0;
     let mut high_hz: f64 = 3000.0;
+    let selected = super::manifest::selected_takes(report).ok();
     for mic in &report.plan.microphones {
-        let take = report
-            .takes
-            .iter()
-            .find(|take| take.raw.source_id == source && take.raw.microphone_id == mic.id)
+        let take = selected
+            .as_ref()
+            .and_then(|map| map.get(&(source, mic.id.as_str())).copied())
+            .or_else(|| {
+                report
+                    .takes
+                    .iter()
+                    .find(|take| take.raw.source_id == source && take.raw.microphone_id == mic.id)
+            })
             .ok_or("missing array take")?;
         let analysis = take.analysis.as_ref().ok_or("missing take analysis")?;
         if !analysis.issues.is_empty() {
@@ -257,11 +263,17 @@ fn event_direction(
     if band_hz[1] <= band_hz[0] {
         return Err("clock uncertainty leaves no supported DOA band".into());
     }
+    let max_delay = array.aperture() / math_audio_dsp::capture_array::SPEED_OF_SOUND_M_S * rate;
+    // Pad the mic-0 SSIR event window by the array aperture propagation span
+    // so arrivals on outer microphones are not truncated at the window edges.
+    let aperture_pad = max_delay.ceil() as usize + 2;
+    let padded_start = start.saturating_sub(aperture_pad);
     let windows: Vec<Vec<f32>> = channels
         .iter()
         .map(|channel| {
+            let padded_end = end.saturating_add(aperture_pad).min(channel.len());
             channel
-                .get(start..end)
+                .get(padded_start..padded_end)
                 .map(<[f32]>::to_vec)
                 .ok_or("invalid event window")
         })
@@ -280,7 +292,6 @@ fn event_direction(
         .into_iter()
         .collect::<Option<Vec<_>>>()
         .ok_or("one or more event pair delays are unreliable")?;
-    let max_delay = array.aperture() / math_audio_dsp::capture_array::SPEED_OF_SOUND_M_S * rate;
     if pairs
         .iter()
         .any(|pair| pair.delay_samples.abs() > max_delay + 0.5)

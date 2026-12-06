@@ -240,6 +240,15 @@ pub fn assemble_ctc_takes(
             )
             .ok_or_else(|| "ctc common-clock resampling refused the mapping".into())
         };
+        if left.raw.clipped_samples > 0
+            || right.raw.clipped_samples > 0
+            || loopback.clipped_samples > 0
+            || ears.iter().any(|sample| sample.abs() >= 1.0)
+            || right_ear.iter().any(|sample| sample.abs() >= 1.0)
+            || loopback_samples.iter().any(|sample| sample.abs() >= 1.0)
+        {
+            return Err("ctc sweep contains silent or digitally clipped input".into());
+        }
         // Apply the identical mapping to all channels, preserving interaural
         // delay and speaker-to-ear travel relative to the electrical loopback.
         let ears = map(&ears)?;
@@ -283,7 +292,7 @@ pub fn assemble_ctc_takes(
         }
         for samples in [ears, right_ear, loopback_samples] {
             if samples.iter().all(|sample| *sample == 0.0)
-                || samples.iter().any(|sample| sample.abs() >= 1.0)
+                || samples.iter().any(|sample| !sample.is_finite())
             {
                 return Err("ctc sweep contains silent or digitally clipped input".into());
             }

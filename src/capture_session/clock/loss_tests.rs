@@ -235,6 +235,7 @@ fn completed_capture_requires_its_declared_loopback_passes() {
     manifest.plan.loopback = Some(crate::capture_session::CaptureLoopback {
         device: manifest.plan.microphones[0].device.clone(),
         input_channel: 7,
+        output_channel: None,
     });
     save(root.path(), &manifest);
     let output = root.path().join("processed");

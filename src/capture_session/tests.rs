@@ -171,6 +171,7 @@ fn invalid_plans_fail_before_hardware_access() {
             p.loopback = Some(CaptureLoopback {
                 device: p.microphones[0].device.clone(),
                 input_channel: p.microphones[0].input_channel,
+                output_channel: None,
             });
         },
         |p| {
@@ -185,6 +186,7 @@ fn invalid_plans_fail_before_hardware_access() {
             p.loopback = Some(CaptureLoopback {
                 device: "other-device".into(),
                 input_channel: 3,
+                output_channel: None,
             });
         },
         |p| p.sweep.bass_octave_duration_s = Some(0.5),
@@ -194,6 +196,7 @@ fn invalid_plans_fail_before_hardware_access() {
             p.loopback = Some(CaptureLoopback {
                 device: p.microphones[0].device.clone(),
                 input_channel: 7,
+                output_channel: None,
             });
             p.ctc = Some(CaptureCtc {
                 left_ear: "seat-left".into(),
@@ -211,6 +214,7 @@ fn invalid_plans_fail_before_hardware_access() {
             p.loopback = Some(CaptureLoopback {
                 device: p.microphones[0].device.clone(),
                 input_channel: 7,
+                output_channel: None,
             });
             p.ctc = Some(CaptureCtc {
                 left_ear: "seat-left".into(),
@@ -241,6 +245,7 @@ fn invalid_plans_fail_before_hardware_access() {
             p.loopback = Some(CaptureLoopback {
                 device: p.microphones[0].device.clone(),
                 input_channel: 7,
+                output_channel: None,
             });
             p.ctc = Some(CaptureCtc {
                 left_ear: "seat-left".into(),
@@ -374,6 +379,7 @@ fn auxiliary_sections_round_trip_when_valid() {
     value.loopback = Some(CaptureLoopback {
         device: value.microphones[0].device.clone(),
         input_channel: 7,
+        output_channel: None,
     });
     let frozen = value.validate().unwrap();
     let restored: CaptureSessionPlan =
@@ -415,6 +421,7 @@ fn ctc_declaration_round_trips_when_valid() {
     value.loopback = Some(CaptureLoopback {
         device: value.microphones[0].device.clone(),
         input_channel: 7,
+        output_channel: None,
     });
     value.ctc = Some(CaptureCtc {
         left_ear: "seat-left".into(),

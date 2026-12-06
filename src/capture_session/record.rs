@@ -391,6 +391,7 @@ fn plan_output_stream_width(session: &ValidatedCaptureSession) -> Option<u16> {
         .iter()
         .map(|source| source.output_channel)
         .chain([super::timing_emitter_channel(session)])
+        .chain(plan.loopback.as_ref().and_then(|lb| lb.output_channel))
         .max()?;
     Some(highest.saturating_add(1))
 }

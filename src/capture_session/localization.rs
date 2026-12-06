@@ -3867,6 +3867,7 @@ mod tests {
             plan.loopback = Some(CaptureLoopback {
                 device: "iface".into(),
                 input_channel: 7,
+                output_channel: None,
             });
         }
         let session = plan.clone().validate().unwrap();
@@ -5240,6 +5241,7 @@ mod tests {
         plan.loopback = Some(crate::capture_session::CaptureLoopback {
             device: "iface".into(),
             input_channel: 7,
+            output_channel: None,
         });
         let lines = localization_readiness(&plan);
         assert!(lines[0].contains("loopback-referenced"));
