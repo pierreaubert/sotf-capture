@@ -16,8 +16,13 @@ impl CalibrationData {
 
         for line in content.lines() {
             let line = line.trim();
-            // Skip empty lines, comments, and headers
-            if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            // Skip empty lines, comments (#, //, *, ;), and headers (.cal/.frd/.txt/.csv)
+            if line.is_empty()
+                || line.starts_with('#')
+                || line.starts_with("//")
+                || line.starts_with('*')
+                || line.starts_with(';')
+            {
                 continue;
             }
             // Skip header lines containing text like "frequency" or "hz"
@@ -26,9 +31,9 @@ impl CalibrationData {
                 continue;
             }
 
-            // Split by comma, tab, or whitespace
+            // Split by comma, semicolon, tab, or whitespace
             let parts: Vec<&str> = line
-                .split([',', '\t', ' '])
+                .split([',', ';', '\t', ' '])
                 .filter(|s| !s.is_empty())
                 .collect();
 
@@ -36,7 +41,7 @@ impl CalibrationData {
                 && let (Ok(freq), Ok(spl)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>())
             {
                 // Validate reasonable frequency range (1 Hz to 100 kHz)
-                if freq > 0.0 && freq <= 100_000.0 && spl.is_finite() {
+                if freq.is_finite() && freq > 0.0 && freq <= 100_000.0 && spl.is_finite() {
                     frequencies.push(freq);
                     spl_db.push(spl);
                 }
@@ -46,6 +51,12 @@ impl CalibrationData {
         if frequencies.is_empty() {
             None
         } else {
+            // Ensure strictly increasing order so downstream interpolation
+            // matches MicrophoneCompensation::from_file.
+            let mut pairs: Vec<(f64, f64)> = frequencies.into_iter().zip(spl_db).collect();
+            pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            pairs.dedup_by(|a, b| (a.0 - b.0).abs() <= 1e-9);
+            let (frequencies, spl_db) = pairs.into_iter().unzip();
             Some(Self {
                 frequencies,
                 spl_db,
