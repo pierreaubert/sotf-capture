@@ -636,11 +636,15 @@ pub fn process_capture_session_with_options(
             "localization".into(),
         ],
     };
-    // Intersect all microphone calibration frequency spans once so minor
-    // endpoint differences (e.g. 19.95 vs 20.0 Hz) never break GD-Opt exact
-    // response-grid equality across takes.
+    // Parse each microphone's calibration file once per session and intersect
+    // their frequency spans so minor endpoint differences (e.g. 19.95 vs 20.0 Hz)
+    // never break GD-Opt exact response-grid equality across takes.
     let mut session_low_hz = manifest.plan.sweep.start_hz;
     let mut session_high_hz = manifest.plan.sweep.end_hz;
+    let mut cached_compensations: std::collections::HashMap<
+        &str,
+        math_audio_dsp::analysis::MicrophoneCompensation,
+    > = std::collections::HashMap::with_capacity(manifest.calibrations.len());
     for calibration in &manifest.calibrations {
         if let Ok(comp) = math_audio_dsp::analysis::MicrophoneCompensation::from_file(
             &output_directory.join(&calibration.file),
@@ -651,6 +655,7 @@ pub fn process_capture_session_with_options(
             if let Some(&last) = comp.frequencies.last() {
                 session_high_hz = session_high_hz.min(f64::from(last));
             }
+            cached_compensations.insert(calibration.microphone_id.as_str(), comp);
         }
     }
     let session_band_hz = (session_low_hz < session_high_hz).then_some((session_low_hz, session_high_hz));
@@ -684,12 +689,14 @@ pub fn process_capture_session_with_options(
             .iter()
             .find(|calibration| calibration.microphone_id == take.microphone_id)
             .ok_or("missing microphone calibration")?;
+        let cached_comp = cached_compensations.get(calibration.microphone_id.as_str());
         let mut analysis = crate::capture_session::analysis::analyze_capture(
             &samples,
             corrected.samples.as_deref(),
             &expected,
             &manifest.plan,
             &output_directory.join(&calibration.file),
+            cached_comp,
             output_directory,
             index,
         );
@@ -718,6 +725,7 @@ pub fn process_capture_session_with_options(
                 &expected,
                 &manifest.plan,
                 &output_directory.join(&calibration.file),
+                cached_comp,
                 output_directory,
                 index,
                 residual_us,

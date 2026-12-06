@@ -789,12 +789,29 @@ fn apply_arrival_bandpass(signal: &[f32], taps: &[f64]) -> Vec<f32> {
 /// window, an unsupported band, a weak correlation
 /// (`arrival_low_confidence`, Q2), or disagreeing direct/strongest
 /// estimators (`arrival_ambiguous`, Q3).
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    reason = "Nonnegative predicted windows round to whole frames and clamp to the recording."
-)]
+/// Session-invariant bandpass FIR kernels and pre-filtered reference sweep
+/// computed once per localization run so each take only filters its own window.
+struct PrecomputedSweepBands {
+    main: Option<(Vec<f64>, Vec<f32>)>,
+    sub: Option<(Vec<f64>, Vec<f32>)>,
+}
+
+impl PrecomputedSweepBands {
+    fn new(sweep: &[f32], rate: u32, sweep_lo_hz: f64, sweep_hi_hz: f64) -> Self {
+        let main = arrival_band(sweep_lo_hz, sweep_hi_hz).map(|(lo, hi)| {
+            let taps = arrival_bandpass(f64::from(rate), lo, hi, ARRIVAL_FIR_TAPS);
+            let filtered = apply_arrival_bandpass(sweep, &taps);
+            (taps, filtered)
+        });
+        let sub = sub_band(sweep_lo_hz, sweep_hi_hz).map(|(lo, hi)| {
+            let taps = arrival_bandpass(f64::from(rate), lo, hi, SUB_FIR_TAPS);
+            let filtered = apply_arrival_bandpass(&detrend_linear(sweep), &taps);
+            (taps, filtered)
+        });
+        Self { main, sub }
+    }
+}
+
 fn estimate_sweep_arrival(
     sweep: &[f32],
     recorded: &[f32],
@@ -802,6 +819,33 @@ fn estimate_sweep_arrival(
     rate: u32,
     sweep_lo_hz: f64,
     sweep_hi_hz: f64,
+) -> Result<SweepArrival, &'static str> {
+    estimate_sweep_arrival_cached(
+        sweep,
+        recorded,
+        predicted_start,
+        rate,
+        sweep_lo_hz,
+        sweep_hi_hz,
+        None,
+    )
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::too_many_lines,
+    reason = "Nonnegative predicted windows round to whole frames and clamp to the recording; cache lookup is inline."
+)]
+fn estimate_sweep_arrival_cached(
+    sweep: &[f32],
+    recorded: &[f32],
+    predicted_start: f64,
+    rate: u32,
+    sweep_lo_hz: f64,
+    sweep_hi_hz: f64,
+    precomputed: Option<&PrecomputedSweepBands>,
 ) -> Result<SweepArrival, &'static str> {
     if sweep.is_empty() || recorded.is_empty() || !predicted_start.is_finite() {
         return Err("sweep_window_missing");
@@ -851,21 +895,42 @@ fn estimate_sweep_arrival(
         };
         (band.0, band.1, ARRIVAL_FIR_TAPS)
     };
-    let taps = arrival_bandpass(f64::from(rate), band_lo, band_hi, tap_count);
-    // Detrend before the low band: DC and rumble drift would otherwise
-    // bias the low-frequency correlation pedestal.
-    let (reference, windowed) = if sub {
-        (
-            apply_arrival_bandpass(&detrend_linear(sweep), &taps),
-            apply_arrival_bandpass(&detrend_linear(window), &taps),
-        )
-    } else {
-        (
-            apply_arrival_bandpass(sweep, &taps),
-            apply_arrival_bandpass(window, &taps),
-        )
-    };
-    let correlation = cross_correlate_envelope(&reference, &windowed, rate)
+    let (owned_reference, windowed): (std::borrow::Cow<'_, [f32]>, Vec<f32>) =
+        if let Some(cache) = precomputed {
+            if sub {
+                let Some((taps, filtered_sweep)) = cache.sub.as_ref() else {
+                    return Err("band_unsupported");
+                };
+                (
+                    std::borrow::Cow::Borrowed(filtered_sweep.as_slice()),
+                    apply_arrival_bandpass(&detrend_linear(window), taps),
+                )
+            } else {
+                let Some((taps, filtered_sweep)) = cache.main.as_ref() else {
+                    return Err("band_unsupported");
+                };
+                (
+                    std::borrow::Cow::Borrowed(filtered_sweep.as_slice()),
+                    apply_arrival_bandpass(window, taps),
+                )
+            }
+        } else {
+            let taps = arrival_bandpass(f64::from(rate), band_lo, band_hi, tap_count);
+            // Detrend before the low band: DC and rumble drift would otherwise
+            // bias the low-frequency correlation pedestal.
+            if sub {
+                (
+                    std::borrow::Cow::Owned(apply_arrival_bandpass(&detrend_linear(sweep), &taps)),
+                    apply_arrival_bandpass(&detrend_linear(window), &taps),
+                )
+            } else {
+                (
+                    std::borrow::Cow::Owned(apply_arrival_bandpass(sweep, &taps)),
+                    apply_arrival_bandpass(window, &taps),
+                )
+            }
+        };
+    let correlation = cross_correlate_envelope(&owned_reference, &windowed, rate)
         .map_err(|_| "arrival_low_confidence")?;
     let confidence_db = f64::from(correlation.peak_to_sidelobe_db);
     if confidence_db.is_nan() || confidence_db < MIN_TDOA_CONFIDENCE_DB {
@@ -981,6 +1046,7 @@ fn take_sweep_arrival(
     fits: &[Option<CaptureClockFit>],
     pooled: Option<f64>,
     sweep: &[f32],
+    precomputed: &PrecomputedSweepBands,
 ) -> Result<SweepArrival, &'static str> {
     let take = report.takes.get(take_index).ok_or("take_unreadable")?;
     let fit = fits
@@ -1008,13 +1074,14 @@ fn take_sweep_arrival(
         .map_err(|_| "take_unreadable")?;
     let layout = &report.stimulus;
     let predicted = predict_sweep_start(&fit, layout.start_chirp_offset, layout.sweep_offset);
-    estimate_sweep_arrival(
+    estimate_sweep_arrival_cached(
         sweep,
         &recorded,
         predicted,
         rate,
         report.plan.sweep.start_hz,
         report.plan.sweep.end_hz,
+        Some(precomputed),
     )
 }
 
@@ -2003,6 +2070,12 @@ pub(super) fn localize_session_with_bench(
     // Arrivals cover every repeat: non-selected repeats still vote in
     // the per-source median (§7.2 step 5), so their clock outliers are
     // reported rather than silently ignored.
+    let precomputed = PrecomputedSweepBands::new(
+        &sweep,
+        report.plan.sample_rate_hz,
+        report.plan.sweep.start_hz,
+        report.plan.sweep.end_hz,
+    );
     let mut arrivals: BTreeMap<usize, Result<SweepArrival, &'static str>> = BTreeMap::new();
     for group in &all_groups {
         for take_index in &group.take_indices {
@@ -2011,8 +2084,15 @@ pub(super) fn localize_session_with_bench(
                 .copied()
                 .flatten()
                 .or(pooled);
-            let arrival =
-                take_sweep_arrival(report, output, *take_index, fits, device_pooled, &sweep);
+            let arrival = take_sweep_arrival(
+                report,
+                output,
+                *take_index,
+                fits,
+                device_pooled,
+                &sweep,
+                &precomputed,
+            );
             if matches!(arrival, Err("clock_outlier")) {
                 let take_id = &report.takes[*take_index].raw.take_id;
                 issues.push(format!(

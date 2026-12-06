@@ -123,12 +123,17 @@ fn broadband_snr(samples: &[f32], layout: &CaptureStimulusLayout) -> Option<f64>
     clippy::cast_precision_loss,
     reason = "Clipped-sample counts are reported as f64 metrics; capture buffers are bounded in size."
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Optional session-cached microphone compensation avoids re-parsing per take."
+)]
 pub(super) fn analyze_capture(
     original: &[f32],
     corrected: Option<&[f32]>,
     stimulus: &CaptureStimulus,
     plan: &CaptureSessionPlan,
     calibration: &Path,
+    cached_compensation: Option<&MicrophoneCompensation>,
     output: &Path,
     index: usize,
 ) -> CaptureAnalysisReport {
@@ -318,6 +323,7 @@ pub(super) fn analyze_capture(
         stimulus,
         plan,
         calibration,
+        cached_compensation,
         &output.join(&name),
         corrected.is_none(),
     ) {
@@ -340,6 +346,7 @@ fn write_magnitude(
     stimulus: &CaptureStimulus,
     plan: &CaptureSessionPlan,
     calibration: &Path,
+    cached_compensation: Option<&MicrophoneCompensation>,
     destination: &Path,
     uncorrected: bool,
 ) -> Result<(), String> {
@@ -401,7 +408,13 @@ fn write_magnitude(
         Some((plan.sweep.start_hz as f32, plan.sweep.end_hz as f32)),
         lag,
     )?;
-    let compensation = MicrophoneCompensation::from_file(calibration)?;
+    let owned_compensation;
+    let compensation = if let Some(cached) = cached_compensation {
+        cached
+    } else {
+        owned_compensation = MicrophoneCompensation::from_file(calibration)?;
+        &owned_compensation
+    };
     let calibration_start = compensation
         .frequencies
         .first()
@@ -510,8 +523,8 @@ mod tests {
         std::fs::write(&raised, "10 6\n24000 6\n").unwrap();
         let first = directory.path().join("first.csv");
         let second = directory.path().join("second.csv");
-        write_magnitude(&stimulus.samples, &stimulus, &plan, &flat, &first, false).unwrap();
-        write_magnitude(&stimulus.samples, &stimulus, &plan, &raised, &second, false).unwrap();
+        write_magnitude(&stimulus.samples, &stimulus, &plan, &flat, None, &first, false).unwrap();
+        write_magnitude(&stimulus.samples, &stimulus, &plan, &raised, None, &second, false).unwrap();
         let first = std::fs::read_to_string(first).unwrap();
         let second = std::fs::read_to_string(second).unwrap();
         assert!(first.lines().count() > 10);
@@ -527,6 +540,7 @@ mod tests {
             &stimulus,
             &plan,
             &flat,
+            None,
             directory.path(),
             2,
         );
@@ -585,7 +599,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let calibration = dir.path().join("mic.txt");
         std::fs::write(&calibration, "10 0\n24000 0\n").unwrap();
-        let report = analyze_capture(&raw, None, &stimulus, &plan, &calibration, dir.path(), 0);
+        let report = analyze_capture(
+            &raw,
+            None,
+            &stimulus,
+            &plan,
+            &calibration,
+            None,
+            dir.path(),
+            0,
+        );
         assert!(report.magnitude_file.is_some(), "{:?}", report.issues);
         assert!(report.broadband_snr_db.is_none());
         assert!(
@@ -603,6 +626,7 @@ mod tests {
             &stimulus,
             &plan,
             &calibration,
+            None,
             &reference_path,
             false,
         )

@@ -101,6 +101,7 @@ pub(super) fn write_phase(
         stimulus,
         plan,
         calibration,
+        None,
         output,
         index,
         residual_us,
@@ -123,6 +124,7 @@ pub(super) fn write_phase_with_bounds(
     stimulus: &CaptureStimulus,
     plan: &CaptureSessionPlan,
     calibration: &Path,
+    cached_compensation: Option<&MicrophoneCompensation>,
     output: &Path,
     index: usize,
     residual_us: f64,
@@ -145,7 +147,13 @@ pub(super) fn write_phase_with_bounds(
     let capture_f64: Vec<_> = capture.iter().map(|&x| f64::from(x)).collect();
     let reference_f64: Vec<_> = reference.iter().map(|&x| f64::from(x)).collect();
     let response = deconvolve_common_clock(&capture_f64, &reference_f64, plan.sample_rate_hz)?;
-    let compensation = MicrophoneCompensation::from_file(calibration)?;
+    let owned_compensation;
+    let compensation = if let Some(cached) = cached_compensation {
+        cached
+    } else {
+        owned_compensation = MicrophoneCompensation::from_file(calibration)?;
+        &owned_compensation
+    };
     let mut low_hz = plan.sweep.start_hz.max(f64::from(
         *compensation
             .frequencies
