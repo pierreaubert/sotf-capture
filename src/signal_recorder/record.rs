@@ -734,6 +734,150 @@ fn fft_bin_frequencies(bin_count: usize, sample_rate: u32) -> Vec<f32> {
         .collect()
 }
 
+/// Index range of FFT bins strictly inside the active stimulus passband
+/// `[f_lo, min(f_hi, 0.49 * sample_rate)]`.
+///
+/// Linear FFT grids extend from DC to Nyquist, so band-limited sweeps (e.g.
+/// subwoofers `20..200 Hz` or `20..20 kHz` at 96 kHz) have most bins outside
+/// the swept band. Passing those noise-only bins to median coherence / SNR
+/// gates causes false failures.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Sample rate is converted to f32 for passband clamping on an f32 frequency grid."
+)]
+fn passband_bin_range(
+    freqs: &[f32],
+    sweep_range: Option<(f32, f32)>,
+    sample_rate: u32,
+) -> std::ops::Range<usize> {
+    let (raw_lo, raw_hi) = sweep_range.map_or((20.0_f32, 20_000.0_f32), |(a, b)| {
+        if a <= b { (a, b) } else { (b, a) }
+    });
+    let lo = raw_lo.max(1.0);
+    let hi = raw_hi.min(0.49 * sample_rate as f32);
+    let start = freqs.partition_point(|&f| f < lo);
+    let end = freqs.partition_point(|&f| f <= hi);
+    if start < end {
+        start..end
+    } else {
+        0..freqs.len()
+    }
+}
+
+/// Estimate the deconvolved transfer-function noise floor `20 * log10(|N(f) / X(f)|)`
+/// on the `bin_count` one-sided deconvolution FFT grid.
+///
+/// The deconvolved response `H(f) = Y(f) / X(f)` is dimensionless transfer gain,
+/// whereas raw silence spectra are in absolute dBFS. Dividing the Welch room-noise
+/// power spectrum (scaled to `capture_len` samples and `accepted_count` averaged
+/// takes) by `|X(f)|^2` puts the noise floor into the exact same transfer-function
+/// dB units as `measured_db`, so `measured_db - noise_tf_db` is the true spectral
+/// SNR and responds accurately to playback level and repeat averaging.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "FFT indices, sample counts, and Hann window angles use f64/usize conversions."
+)]
+pub(super) fn transfer_function_noise_floor_db(
+    silence: &[f32],
+    reference: &[f32],
+    bin_count: usize,
+    capture_len: usize,
+    accepted_count: usize,
+) -> Vec<f32> {
+    use rustfft::FftPlanner;
+    use rustfft::num_complex::Complex;
+
+    let fft_size = bin_count.saturating_sub(1) * 2;
+    if fft_size == 0 || silence.is_empty() || reference.is_empty() {
+        return vec![-200.0; bin_count];
+    }
+
+    // 1. Estimate two-sided per-sample noise PSD S_w(b) from `silence` via
+    //    50%-overlapped Hann-windowed Welch periodograms.
+    let seg_len = if silence.len() >= 64 {
+        let mut p = 64_usize;
+        while p * 2 <= silence.len().min(2048) {
+            p *= 2;
+        }
+        p
+    } else {
+        silence.len().next_power_of_two().max(2)
+    };
+    let hop = (seg_len / 2).max(1);
+    let mut planner = FftPlanner::<f64>::new();
+    let seg_fft = planner.plan_fft_forward(seg_len);
+    let seg_bins = seg_len / 2 + 1;
+    let window: Vec<f64> = (0..seg_len)
+        .map(|i| {
+            0.5 * (1.0 - (2.0 * std::f64::consts::PI * i as f64 / seg_len as f64).cos())
+        })
+        .collect();
+    let window_energy: f64 = window.iter().map(|w| w * w).sum::<f64>().max(1e-20);
+
+    let mut psd = vec![0.0_f64; seg_bins];
+    let mut buf = vec![Complex::new(0.0_f64, 0.0); seg_len];
+    let mut seg_count = 0_usize;
+    let mut offset = 0_usize;
+    loop {
+        if offset + seg_len <= silence.len() {
+            for i in 0..seg_len {
+                buf[i] = Complex::new(f64::from(silence[offset + i]) * window[i], 0.0);
+            }
+        } else if seg_count == 0 {
+            for i in 0..seg_len {
+                let s = silence.get(i).copied().unwrap_or(0.0);
+                buf[i] = Complex::new(f64::from(s) * window[i], 0.0);
+            }
+        } else {
+            break;
+        }
+        seg_fft.process(&mut buf);
+        for b in 0..seg_bins {
+            psd[b] += buf[b].norm_sqr();
+        }
+        seg_count += 1;
+        if offset + seg_len >= silence.len() {
+            break;
+        }
+        offset += hop;
+    }
+    let psd_scale = 1.0 / (seg_count.max(1) as f64 * window_energy);
+    for value in &mut psd {
+        *value *= psd_scale;
+    }
+
+    // 2. Reference spectrum |X(k)|^2 on the exact deconvolution FFT grid.
+    let ref_fft = planner.plan_fft_forward(fft_size);
+    let mut ref_buf = vec![Complex::new(0.0_f64, 0.0); fft_size];
+    for (dst, &src) in ref_buf.iter_mut().zip(reference.iter()) {
+        dst.re = f64::from(src);
+    }
+    ref_fft.process(&mut ref_buf);
+
+    // 3. Map S_w onto each deconvolution bin k and divide by K * |X(k)|^2.
+    let n_eff = capture_len.max(reference.len()) as f64;
+    let k_avg = accepted_count.max(1) as f64;
+    let mut out = Vec::with_capacity(bin_count);
+    for (k, ref_val) in ref_buf.iter().take(bin_count).enumerate() {
+        let pos = (k as f64) * (seg_len as f64) / (fft_size as f64);
+        let lo = (pos.floor() as usize).min(seg_bins - 1);
+        let hi = (lo + 1).min(seg_bins - 1);
+        let frac = pos - lo as f64;
+        let s_w = psd[lo] * (1.0 - frac) + psd[hi] * frac;
+        let x_mag2 = ref_val.norm_sqr().max(1e-20);
+        let tf_noise_power = (n_eff * s_w) / (k_avg * x_mag2);
+        let db = if tf_noise_power > 1e-20 {
+            10.0 * tf_noise_power.log10()
+        } else {
+            -200.0
+        };
+        out.push(db as f32);
+    }
+    out
+}
+
 /// Pre-sweep room-noise window of one take.
 ///
 /// The capture lead-in before the reference's first sample arrives
@@ -926,6 +1070,7 @@ pub(super) fn analyze_sweep_takes(
     // (frequencies, values) on the deconvolution FFT grid; repeats only.
     let mut coherence_grid: Option<(Vec<f32>, Vec<f32>)> = None;
     let mut measured_grid: Option<(Vec<f32>, Vec<f32>)> = None;
+    let mut quality_noise_tf: Option<Vec<f32>> = None;
     #[allow(clippy::needless_late_init)]
     let noise_floor_grid: Option<(Vec<f32>, Vec<f32>)>;
     let noise_floor_unknown_reason: Option<&'static str>;
@@ -1060,6 +1205,15 @@ pub(super) fn analyze_sweep_takes(
             (
                 fft_bin_frequencies(values.len(), analysis_sample_rate),
                 values,
+            )
+        });
+        quality_noise_tf = noise_floor_unknown_reason.is_none().then(|| {
+            transfer_function_noise_floor_db(
+                silence,
+                analysis_reference,
+                response.len(),
+                analysis_capture.len(),
+                accepted_count,
             )
         });
     }
@@ -1240,30 +1394,30 @@ pub(super) fn analyze_sweep_takes(
 
     // Per-take quality report. Advisory only — the silence/clip/lag gates
     // above already hard-failed unusable takes. Repeat captures supply the
-    // real coherence and the measured-spectrum/noise-floor pair (both on the
-    // deconvolution grid); single takes keep the Task-7 None-metrics.
+    // real coherence and the measured-spectrum/noise-floor pair band-limited
+    // strictly to the active stimulus passband; single takes keep the Task-7
+    // None-metrics.
     let (quality_coherence, quality_measured, quality_noise) = if single_take {
         (None, None, None)
     } else {
-        let noise_on_measured_grid = match (&measured_grid, &noise_floor_grid) {
-            (Some((measured_freqs, _)), Some((noise_freqs, noise_values))) => Some(
-                interpolate_log_frequency_grid(noise_freqs, noise_values, measured_freqs),
-            ),
-            _ => None,
-        };
-        match noise_on_measured_grid {
-            Some(noise) => (
-                coherence_grid.as_ref().map(|(_, values)| values.as_slice()),
-                measured_grid.as_ref().map(|(_, values)| values.as_slice()),
-                Some(noise),
-            ),
+        let coh_slice = coherence_grid.as_ref().map(|(freqs, values)| {
+            let range = passband_bin_range(freqs, sweep_range, analysis_sample_rate);
+            &values[range]
+        });
+        match (&measured_grid, &quality_noise_tf) {
+            (Some((measured_freqs, measured_values)), Some(noise_values))
+                if measured_values.len() == noise_values.len() =>
+            {
+                let range = passband_bin_range(measured_freqs, sweep_range, analysis_sample_rate);
+                (
+                    coh_slice,
+                    Some(&measured_values[range.clone()]),
+                    Some(&noise_values[range]),
+                )
+            }
             // The SNR pair must be supplied together or not at all (see
             // build_capture_quality).
-            None => (
-                coherence_grid.as_ref().map(|(_, values)| values.as_slice()),
-                None,
-                None,
-            ),
+            _ => (coh_slice, None, None),
         }
     };
     let quality = build_capture_quality(
@@ -1271,7 +1425,7 @@ pub(super) fn analyze_sweep_takes(
         &lag_for_quality,
         quality_coherence,
         quality_measured,
-        quality_noise.as_deref(),
+        quality_noise,
         quality_issues,
     );
     log_capture_quality(&quality, log_tag);
