@@ -124,7 +124,7 @@ pub(super) fn drain_capture<T>(consumer: &mut rtrb::Consumer<T>, expected_len: u
 /// always kept (appended in parentheses) for debugging; when no advice
 /// applies, the result is just `"{context}: {err}"`, i.e. identical to the
 /// previous formatting.
-/// Whether a PipeWire server is detectable on this host. Split out
+/// Whether a `PipeWire` server is detectable on this host. Split out
 /// from the advice text so both wordings are unit-testable without
 /// depending on the test machine's audio setup.
 fn pipewire_active() -> bool {

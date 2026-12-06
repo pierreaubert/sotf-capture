@@ -29,7 +29,7 @@ pub enum DeviceClass {
     /// counts/rates are negotiated by the server, not the hardware.
     Server,
     /// A virtual/loopback/monitor endpoint created in software
-    /// (monitor sources, loopback sinks, virtual cables, SotF's own
+    /// (monitor sources, loopback sinks, virtual cables, `SotF`'s own
     /// systemwide sink). Never a physical output; the correct capture
     /// source for system audio.
     Virtual,
@@ -195,7 +195,6 @@ pub fn pcm_role_rank(device_id: &str) -> u32 {
         "sysdefault" => 4,
         "front" | "surround21" | "surround40" | "surround41" | "surround50" | "surround51"
         | "surround71" | "center_lfe" | "rear" | "side" | "hdmi" | "iec958" | "spdif" => 3,
-        "hw" => 2,
         "dmix" | "dsnoop" => 1,
         _ => 2,
     }

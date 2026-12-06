@@ -1,5 +1,5 @@
 //! Manual probe (ignored): what widths does cpal/ALSA report for the
-//! server PCMs when an 8-position PipeWire sink exists and is default?
+//! server PCMs when an 8-position `PipeWire` sink exists and is default?
 use cpal::traits::{DeviceTrait, HostTrait};
 
 #[test]
@@ -16,13 +16,11 @@ fn probe_server_pcm_widths() {
         }
         let name = device
             .description()
-            .map(|d| d.name().to_string())
-            .unwrap_or_default();
+            .map_or_default(|d| d.name().to_string());
         let default_cfg = device.default_output_config().ok();
         let mut counts: Vec<u16> = device
             .supported_output_configs()
-            .map(|cfgs| cfgs.map(|c| c.channels()).collect())
-            .unwrap_or_default();
+            .map_or_default(|cfgs| cfgs.map(|c| c.channels()).collect());
         counts.sort_unstable();
         counts.dedup();
         println!(

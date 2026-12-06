@@ -10,8 +10,7 @@ pub(super) fn find_real_output_device(host: &cpal::Host) -> Option<Device> {
     let default = host.default_output_device()?;
     let name = default
         .description()
-        .map(|d| d.name().to_string())
-        .unwrap_or_default();
+        .map_or_default(|d| d.name().to_string());
 
     if !is_null_device(&name) {
         return Some(default);
@@ -26,8 +25,7 @@ pub(super) fn find_real_output_device(host: &cpal::Host) -> Option<Device> {
     for dev in devices {
         let dev_name = dev
             .description()
-            .map(|d| d.name().to_string())
-            .unwrap_or_default();
+            .map_or_default(|d| d.name().to_string());
         if !is_null_device(&dev_name) && !dev_name.is_empty() {
             log::info!("[AUDIO] Using fallback output device: '{dev_name}'");
             return Some(dev);
@@ -73,12 +71,11 @@ pub fn find_device(
     let device_info: Vec<(String, String)> = devices
         .iter()
         .map(|d| {
-            let id = d.id().ok().map(|i| i.to_string()).unwrap_or_default();
+            let id = d.id().ok().map_or_default(|i| i.to_string());
             let name = d
                 .description()
                 .ok()
-                .map(|desc| desc.name().to_string())
-                .unwrap_or_default();
+                .map_or_default(|desc| desc.name().to_string());
             (id, name)
         })
         .collect();

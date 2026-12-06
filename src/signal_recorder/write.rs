@@ -30,7 +30,6 @@ where
 }
 
 #[cfg(feature = "capture-io")]
-#[cfg(feature = "capture-io")]
 pub(super) fn write_capture_pairs_to_ring<T>(
     producer: &mut rtrb::Producer<(f32, f32)>,
     data: &[T],

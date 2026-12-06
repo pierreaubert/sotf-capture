@@ -1,18 +1,18 @@
-//! Manual PipeWire channel-mapping oracle (ignored by default).
+//! Manual `PipeWire` channel-mapping oracle (ignored by default).
 //!
 //! Plays a 1 kHz tone on one index of an N-channel cpal/ALSA output
-//! stream so an external driver can record a PipeWire sink's monitor
+//! stream so an external driver can record a `PipeWire` sink's monitor
 //! and see which sink position actually received the energy. This is
 //! the measurement behind the #258 width/position rules: it proves
 //! where each (stream width, index) pair lands through the
 //! ALSA->PipeWire path instead of assuming a channel map.
 //!
 //! Environment:
-//!   SOTF_ORACLE_DEVICE   cpal output device name/id substring
+//!   `SOTF_ORACLE_DEVICE`   cpal output device name/id substring
 //!                        (default: "default")
-//!   SOTF_ORACLE_WIDTH    stream channel count (default: 8)
-//!   SOTF_ORACLE_INDEX    channel index to energize (default: 0)
-//!   SOTF_ORACLE_SECS     tone duration seconds (default: 2)
+//!   `SOTF_ORACLE_WIDTH`    stream channel count (default: 8)
+//!   `SOTF_ORACLE_INDEX`    channel index to energize (default: 0)
+//!   `SOTF_ORACLE_SECS`     tone duration seconds (default: 2)
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
@@ -40,8 +40,7 @@ fn play_tone_at_width_and_index() {
         .expect("enumerate outputs")
         .find(|d| {
             d.id()
-                .map(|id| id.to_string() == format!("alsa:{device_substr}"))
-                .unwrap_or(false)
+                .is_ok_and(|id| id.to_string() == format!("alsa:{device_substr}"))
         })
         .or_else(|| host.default_output_device())
         .expect("output device");
@@ -78,9 +77,13 @@ fn play_tone_at_width_and_index() {
 
 /// Same oracle, but through the production `CpalPlayback` backend
 /// (chooser + stream-width plumbing), playing a generated stimulus
-/// WAV. Env: SOTF_ORACLE_WIDTH / SOTF_ORACLE_INDEX as above.
+/// WAV. Env: `SOTF_ORACLE_WIDTH` / `SOTF_ORACLE_INDEX` as above.
 #[test]
 #[ignore = "manual oracle: needs a running PipeWire session + test sink"]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Manual oracle tone generator uses short sample counts."
+)]
 fn play_via_cpal_playback() {
     use sotf_capture::signal_recorder::{CpalPlayback, SweepPlayback};
 
@@ -134,12 +137,16 @@ fn play_via_cpal_playback() {
     println!("cpal playback width={width} index={index} done");
 }
 
-/// Same oracle through the native PipeWire backend. Env:
-/// SOTF_ORACLE_DEVICE (sink node.name/description or `default`),
-/// SOTF_ORACLE_WIDTH, SOTF_ORACLE_INDEX.
+/// Same oracle through the native `PipeWire` backend. Env:
+/// `SOTF_ORACLE_DEVICE` (sink node.name/description or `default`),
+/// `SOTF_ORACLE_WIDTH`, `SOTF_ORACLE_INDEX`.
 #[cfg(all(target_os = "linux", target_env = "gnu", feature = "pipewire-io"))]
 #[test]
 #[ignore = "manual oracle: needs a running PipeWire session + test sink"]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Manual oracle tone generator uses short sample counts."
+)]
 fn play_via_pipewire_playback() {
     use sotf_capture::signal_recorder::{PipeWirePlayback, SweepPlayback};
     let _ = env_logger::try_init();

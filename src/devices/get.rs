@@ -368,8 +368,7 @@ pub fn list_output_devices() -> Result<Vec<AudioDevice>, String> {
         });
         let available_sample_rates = default_config
             .as_ref()
-            .map(|config| vec![config.sample_rate])
-            .unwrap_or_default();
+            .map_or_default(|config| vec![config.sample_rate]);
         output_devices.push(AudioDevice {
             device_id,
             name,
@@ -424,8 +423,7 @@ pub fn list_input_devices() -> Result<Vec<AudioDevice>, String> {
         });
         let available_sample_rates = default_config
             .as_ref()
-            .map(|config| vec![config.sample_rate])
-            .unwrap_or_default();
+            .map_or_default(|config| vec![config.sample_rate]);
         input_devices.push(AudioDevice {
             device_id,
             name,

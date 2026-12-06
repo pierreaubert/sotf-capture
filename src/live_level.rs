@@ -318,16 +318,11 @@ pub fn stream_live_levels(
         .iter()
         .map(|device| {
             (
-                device
-                    .id()
-                    .ok()
-                    .map(|id| id.to_string())
-                    .unwrap_or_default(),
+                device.id().ok().map_or_default(|id| id.to_string()),
                 device
                     .description()
                     .ok()
-                    .map(|description| description.name().to_owned())
-                    .unwrap_or_default(),
+                    .map_or_default(|description| description.name().to_owned()),
             )
         })
         .collect();

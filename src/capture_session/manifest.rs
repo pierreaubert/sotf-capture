@@ -58,7 +58,7 @@ fn speaker_estimated_position(
         .ranges
         .iter()
         .find(|row| row.source_id == source_id)
-        .map(|row| {
+        .map_or_default(|row| {
             row.cells
                 .iter()
                 .map(|cell| EstimatedRangeCell {
@@ -68,8 +68,7 @@ fn speaker_estimated_position(
                     reason: cell.reason.clone(),
                 })
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     Some(EstimatedPosition {
         position_m: position.position_m,
         sigma_m: position.sigma_m,

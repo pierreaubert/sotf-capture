@@ -1800,7 +1800,7 @@ fn loopback_stable(
                 .then_some(mic.id.as_str())
         })
     };
-    for source_index in 0..report.plan.sources.len() {
+    for (source_index, source) in report.plan.sources.iter().enumerate() {
         let source_groups: Vec<&SelectedGroup> = usable
             .iter()
             .filter(|group| group.source_index == source_index)
@@ -1812,7 +1812,7 @@ fn loopback_stable(
         let Some(microphone) = common_microphone(&source_groups) else {
             issues.push(format!(
                 "loopback stability unverified for source {}: no shared fitted microphone",
-                report.plan.sources[source_index].id
+                source.id
             ));
             continue;
         };
@@ -1824,13 +1824,13 @@ fn loopback_stable(
             Some(scatter) if scatter > LOOPBACK_STABILITY_TOL_SAMPLES => {
                 issues.push(format!(
                     "loopback_unstable: electrical residuals of source {} scatter {scatter:.1} samples across repeats; loopback ranging disabled",
-                    report.plan.sources[source_index].id
+                    source.id
                 ));
                 return false;
             }
             Some(scatter) => issues.push(format!(
                 "loopback residuals of source {} scatter {scatter:.2} samples across {} repeats",
-                report.plan.sources[source_index].id,
+                source.id,
                 residuals.len()
             )),
             None => {}

@@ -253,8 +253,7 @@ impl SweepPlayback for CpalPlayback {
             output_device.id().ok(),
             output_device
                 .description()
-                .map(|d| d.name().to_string())
-                .unwrap_or_default(),
+                .map_or_default(|d| d.name().to_string()),
             selected.channels,
             selected.sample_rate,
             channel,

@@ -312,11 +312,9 @@ fn run_bass_anchor_core(
             cr.bass_anchor_magnitude,
             cr.bass_anchor_stability_deg,
             cr.bass_anchor_loopback_phase_deg
-                .map(|p| format!("  lb_phase={p:.2}°"))
-                .unwrap_or_default(),
+                .map_or_default(|p| format!("  lb_phase={p:.2}°")),
             cr.bass_anchor_coherence
-                .map(|c| format!("  γ²={c:.3}"))
-                .unwrap_or_default()
+                .map_or_default(|c| format!("  γ²={c:.3}"))
         );
     }
 
