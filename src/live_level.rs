@@ -314,7 +314,7 @@ pub fn stream_live_levels(
     if crate::devices::is_asio_device(&config.input_device) {
         return Err("ASIO monitoring requires Windows and the asio feature".into());
     }
-    let host = crate::devices::get_host_for_device(Some(&config.input_device));
+    let host = crate::devices::shared_host_for_device(Some(&config.input_device));
     #[cfg(all(target_os = "windows", feature = "asio"))]
     if crate::devices::is_asio_device(&config.input_device) && host.id() != cpal::HostId::Asio {
         return Err("requested ASIO host is unavailable".into());

@@ -609,7 +609,7 @@ fn capture_native(
             ));
         }
     }
-    let host = crate::devices::get_host_for_device(Some(&request.output_device));
+    let host = crate::devices::shared_host_for_device(Some(&request.output_device));
     let output = crate::devices::find_device(&host, &request.output_device, false)?;
     let output_config = exact_config(
         output
@@ -653,7 +653,7 @@ fn capture_native(
     // Build every stream before any stream starts. Dropping this vector handles
     // cleanup if device setup or any later play() call fails partway through.
     for group in groups {
-        let input_host = crate::devices::get_host_for_device(Some(&group.name));
+        let input_host = crate::devices::shared_host_for_device(Some(&group.name));
         let device = crate::devices::find_device(&input_host, &group.name, true)?;
         let device_id = device
             .id()

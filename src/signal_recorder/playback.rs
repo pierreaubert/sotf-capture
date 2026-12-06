@@ -215,7 +215,7 @@ impl SweepPlayback for CpalPlayback {
         if self.stream.is_some() {
             return Err("playback is already active".into());
         }
-        let host = crate::devices::get_host_for_device(device_name);
+        let host = crate::devices::shared_host_for_device(device_name);
         let output_device = if let Some(name) = device_name {
             crate::devices::find_device(&host, name, false)?
         } else {

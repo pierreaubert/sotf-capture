@@ -334,7 +334,7 @@ pub(super) fn play_per_channel_and_record_mono(
         (f64::from(silence_duration_ms) / 1000.0 * f64::from(sample_rate)) as usize;
 
     // --- Output device discovery + hardware channel count ---
-    let host = crate::devices::get_host_for_device(output_device_name);
+    let host = crate::devices::shared_host_for_device(output_device_name);
     let output_device = if let Some(dev_name) = output_device_name {
         crate::devices::find_device(&host, dev_name, false).map_err(|e| {
             actionable_capture_error(&format!("[{log_tag}] Output device not usable"), &e)
@@ -444,7 +444,7 @@ pub(super) fn play_per_channel_and_record_mono(
     );
 
     // --- Input device + stream setup ---
-    let input_host = crate::devices::get_host_for_device(input_device_name);
+    let input_host = crate::devices::shared_host_for_device(input_device_name);
     let input_device = if let Some(dev_name) = input_device_name {
         crate::devices::find_device(&input_host, dev_name, true).map_err(|e| {
             actionable_capture_error(&format!("[{log_tag}] Input device not usable"), &e)

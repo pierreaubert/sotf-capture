@@ -11,6 +11,70 @@ use super::types::SharedAudioState;
 use super::types::deduplicate_linux_devices;
 use cpal::traits::{DeviceTrait, HostTrait};
 use std::collections::HashMap;
+use std::sync::Arc;
+
+#[cfg(all(target_os = "windows", feature = "asio"))]
+static SHARED_ASIO_HOST: std::sync::OnceLock<Result<Arc<cpal::Host>, String>> =
+    std::sync::OnceLock::new();
+
+#[cfg(all(target_os = "windows", feature = "asio"))]
+pub(super) fn shared_asio_host() -> Result<Arc<cpal::Host>, String> {
+    SHARED_ASIO_HOST
+        .get_or_init(|| {
+            cpal::host_from_id(cpal::HostId::Asio)
+                .map(Arc::new)
+                .map_err(|e| e.to_string())
+        })
+        .clone()
+}
+
+/// Return a shared `cpal::Host` for a device identifier.
+///
+/// On Windows with the `asio` feature enabled, ASIO drivers often allow only a
+/// single `IASIO` COM instance per process. Sharing one lazily-initialized
+/// `Arc<cpal::Host>` across playback and capture calls avoids duplex setup
+/// failures when both sides target `"ASIO:..."`.
+#[must_use]
+pub fn shared_host_for_device(device_identifier: Option<&str>) -> Arc<cpal::Host> {
+    #[cfg(target_os = "linux")]
+    super::alsa_error_handler::install_alsa_error_handler();
+    #[cfg(all(target_os = "windows", feature = "asio"))]
+    {
+        if let Some(id) = device_identifier
+            && is_asio_device(id)
+        {
+            let asio_name = strip_asio_prefix(id);
+            log::info!("[AUDIO] ASIO device requested: '{asio_name}', reusing shared ASIO host");
+            match shared_asio_host() {
+                Ok(host) => return host,
+                Err(e) => {
+                    log::error!(
+                        "[AUDIO] Failed to initialize ASIO host: {e}. Falling back to default host."
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(not(all(target_os = "windows", feature = "asio")))]
+    if let Some(id) = device_identifier
+        && is_asio_device(id)
+    {
+        #[cfg(not(target_os = "windows"))]
+        log::warn!(
+            "[AUDIO] ASIO device '{}' requested but ASIO is only available on Windows",
+            strip_asio_prefix(id)
+        );
+        #[cfg(all(target_os = "windows", not(feature = "asio")))]
+        log::warn!(
+            "[AUDIO] ASIO device '{}' requested but the 'asio' feature is not enabled. \
+             Rebuild with --features asio to enable ASIO support.",
+            strip_asio_prefix(id)
+        );
+    }
+
+    Arc::new(cpal::default_host())
+}
 
 /// Get the appropriate cpal Host for a device identifier.
 ///
@@ -449,7 +513,7 @@ pub fn list_input_devices() -> Result<Vec<AudioDevice>, String> {
 /// Sorted Vec of supported sample rates, or None if device not found
 #[must_use]
 pub fn get_device_supported_sample_rates(device_identifier: Option<&str>) -> Option<Vec<u32>> {
-    let host = get_host_for_device(device_identifier);
+    let host = shared_host_for_device(device_identifier);
 
     // Find the device
     let device = if let Some(identifier) = device_identifier {
@@ -501,7 +565,7 @@ pub fn get_device_supported_sample_rates(device_identifier: Option<&str>) -> Opt
 /// The device's current sample rate, or None if device not found
 #[must_use]
 pub fn get_device_current_sample_rate(device_identifier: Option<&str>) -> Option<u32> {
-    let host = get_host_for_device(device_identifier);
+    let host = shared_host_for_device(device_identifier);
 
     // Find the device
     let device = if let Some(identifier) = device_identifier {
@@ -571,7 +635,7 @@ pub fn get_device_properties(
     device_identifier: String,
     is_input: bool,
 ) -> Result<serde_json::Value, String> {
-    let host = get_host_for_device(Some(&device_identifier));
+    let host = shared_host_for_device(Some(&device_identifier));
     let device = find_device(&host, &device_identifier, is_input)?;
 
     // Get display name from description

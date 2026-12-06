@@ -10,7 +10,7 @@ use cpal::traits::{DeviceTrait, HostTrait};
 #[cfg(all(target_os = "windows", feature = "asio"))]
 #[must_use]
 pub fn list_asio_devices() -> Vec<String> {
-    match cpal::host_from_id(cpal::HostId::Asio) {
+    match super::get::shared_asio_host() {
         Ok(host) => {
             let mut devices = Vec::new();
             let mut seen = std::collections::HashSet::new();

@@ -452,7 +452,7 @@ impl SweepRecorder for CpalRecorder {
             return Err(format!("[{tag}] No input channels requested"));
         }
 
-        let host = crate::devices::get_host_for_device(device);
+        let host = crate::devices::shared_host_for_device(device);
         let input_device = if let Some(dev_name) = device {
             log::info!("[{tag}] Looking for input device: {dev_name}");
             crate::devices::find_device(&host, dev_name, true).map_err(|e| {

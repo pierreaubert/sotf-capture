@@ -67,7 +67,7 @@ pub fn set_audio_device(
     config: AudioConfig,
     audio_state: &SharedAudioState,
 ) -> Result<String, String> {
-    let host = super::get::get_host_for_device(Some(&device_identifier));
+    let host = super::get::shared_host_for_device(Some(&device_identifier));
     let device = super::find::find_device(&host, &device_identifier, is_input)?;
 
     // Validate the configuration against device capabilities

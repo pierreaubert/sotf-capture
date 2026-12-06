@@ -55,7 +55,7 @@ pub fn verify_working_sample_rate(
         return Some(requested_rate);
     }
 
-    let host = super::get_host_for_device(device_identifier);
+    let host = super::shared_host_for_device(device_identifier);
     let device = if let Some(id) = device_identifier {
         super::find_device(&host, id, false).ok()?
     } else {
