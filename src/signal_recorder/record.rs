@@ -617,9 +617,104 @@ pub(super) fn correction_keeps_lock(
 }
 
 /// REW-style synchronous averaging: align each accepted take at its lag,
-/// zero-pad to the common length, and average in the time domain. The result
-/// is what gets written to disk and analyzed, so the final curve is
-/// consistent with the averaged-complex response used for coherence.
+/// Refine the relative lag between an aligned reference take and a candidate
+/// take to sub-sample precision using a small local cross-correlation search
+/// (`±2` samples) followed by parabolic peak interpolation.
+///
+/// Returns the fractional sample offset to add to `base_lag` so the candidate
+/// aligns with `reference` without `±0.5..1` sample HF comb-filtering.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Cross-correlation accumulation in f64."
+)]
+fn refine_fractional_lag(reference: &[f32], candidate: &[f32], base_lag: usize) -> f64 {
+    const MAX_SHIFT: isize = 2;
+    const SEARCH_LEN: usize = 65_536;
+    let mut scores = [0.0_f64; 5]; // shifts -2, -1, 0, +1, +2
+    for (idx, shift) in (-MAX_SHIFT..=MAX_SHIFT).enumerate() {
+        let cand_start = base_lag.saturating_add_signed(shift);
+        let len = reference
+            .len()
+            .min(candidate.len().saturating_sub(cand_start))
+            .min(SEARCH_LEN);
+        if len < 64 {
+            continue;
+        }
+        let mut dot = 0.0_f64;
+        for i in 0..len {
+            dot += f64::from(reference[i]) * f64::from(candidate[cand_start + i]);
+        }
+        scores[idx] = dot / len as f64;
+    }
+    let best_idx = scores
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map_or(2, |(i, _)| i);
+    let best_shift = best_idx.cast_signed() - MAX_SHIFT;
+    let frac = if best_idx > 0 && best_idx + 1 < scores.len() {
+        let y_prev = scores[best_idx - 1];
+        let y_peak = scores[best_idx];
+        let y_next = scores[best_idx + 1];
+        let denom = y_prev - 2.0 * y_peak + y_next;
+        if denom.abs() > 1e-12 && y_peak >= y_prev && y_peak >= y_next {
+            (0.5 * (y_prev - y_next) / denom).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    best_shift as f64 + frac
+}
+
+/// Evaluate an 8-tap Hann-windowed sinc fractional-delay sample at `pos`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "Integer floor index is bounds-checked against slice length and tap count is 8."
+)]
+fn sinc8_sample(samples: &[f32], pos: f64) -> f64 {
+    const HALF_TAPS: isize = 4;
+    if pos < 0.0 || pos >= samples.len() as f64 {
+        return 0.0;
+    }
+    let center = pos.floor() as isize;
+    let frac = pos - center as f64;
+    if frac.abs() < 1e-6 {
+        return f64::from(samples[center as usize]);
+    }
+    let mut acc = 0.0_f64;
+    let mut weight_sum = 0.0_f64;
+    let pi = std::f64::consts::PI;
+    for tap in (-HALF_TAPS + 1)..=HALF_TAPS {
+        let idx = center + tap;
+        if idx < 0 || (idx as usize) >= samples.len() {
+            continue;
+        }
+        let x = frac - tap as f64;
+        let sinc = if x.abs() < 1e-12 {
+            1.0
+        } else {
+            (pi * x).sin() / (pi * x)
+        };
+        let window = f64::midpoint(1.0, (pi * x / HALF_TAPS as f64).cos());
+        let w = sinc * window;
+        acc += f64::from(samples[idx as usize]) * w;
+        weight_sum += w;
+    }
+    if weight_sum.abs() > 1e-12 {
+        acc / weight_sum
+    } else {
+        0.0
+    }
+}
+
+/// Align accepted repeat takes to sub-sample precision against the first
+/// accepted take, zero-pad to the common length, and average in the time
+/// domain. The result is what gets written to disk and analyzed, so the final
+/// curve is consistent with the averaged-complex response used for coherence.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
@@ -640,11 +735,32 @@ fn average_aligned_takes(
             "repeat-sweep averaging: no accepted take has samples past its lag".to_string(),
         );
     }
+    let ref_idx = accepted_indices[0];
+    let ref_lag = usize::try_from(lag_estimates[ref_idx].lag_samples).unwrap_or(0);
+    let ref_slice = &takes[ref_idx][ref_lag..];
+
     let mut sum = vec![0.0_f64; common_len];
     for &index in accepted_indices {
         let lag = usize::try_from(lag_estimates[index].lag_samples).unwrap_or(0);
-        for (out, &sample) in sum.iter_mut().zip(takes[index][lag..].iter()) {
-            *out += f64::from(sample);
+        let delta = if index == ref_idx {
+            0.0
+        } else {
+            refine_fractional_lag(ref_slice, &takes[index], lag)
+        };
+        if delta.abs() < 1e-4 {
+            for (out, &sample) in sum.iter_mut().zip(takes[index][lag..].iter()) {
+                *out += f64::from(sample);
+            }
+        } else {
+            let base = lag as f64 + delta;
+            let take = &takes[index];
+            for (i, out) in sum.iter_mut().enumerate() {
+                let pos = base + i as f64;
+                if pos >= take.len() as f64 {
+                    break;
+                }
+                *out += sinc8_sample(take, pos);
+            }
         }
     }
     let scale = 1.0 / accepted_indices.len() as f64;
@@ -1047,6 +1163,8 @@ pub(super) fn analyze_sweep_takes(
     let mut corrected_takes = Vec::with_capacity(raw_takes.len());
     let mut per_take_drift: Vec<TakeDrift> = Vec::with_capacity(raw_takes.len());
     let mut take_lags = Vec::with_capacity(raw_takes.len());
+    let mut surviving_takes: Vec<&Vec<f32>> = Vec::with_capacity(raw_takes.len());
+    let mut lock_errors: Vec<(usize, String)> = Vec::new();
     for (take_index, raw) in raw_takes.iter().enumerate() {
         check_cancel()?;
         let take_tag = if single_take {
@@ -1074,16 +1192,13 @@ pub(super) fn analyze_sweep_takes(
                 Ok::<_, String>(lag)
             })();
             match lag {
-                Ok(lag) => take_lags.push(lag),
+                Ok(lag) => {
+                    take_lags.push(lag);
+                    surviving_takes.push(raw);
+                }
                 Err(error) => {
-                    return Err(lock_failure_with_evidence(
-                        &take_tag,
-                        recorded_wav_path,
-                        take_index,
-                        raw,
-                        analysis_sample_rate,
-                        error,
-                    ));
+                    lock_errors.push((take_index, error));
+                    continue;
                 }
             }
         }
@@ -1100,12 +1215,42 @@ pub(super) fn analyze_sweep_takes(
         per_take_drift.push(take_drift);
         corrected_takes.push(corrected);
     }
+    if !lock_errors.is_empty() {
+        let min_surviving = if single_take {
+            1
+        } else {
+            MIN_REPEAT_SWEEPS as usize
+        };
+        if surviving_takes.len() < min_surviving {
+            let (take_index, error) = lock_errors.remove(0);
+            let take_tag = if single_take {
+                log_tag.to_string()
+            } else {
+                format!("{log_tag} take {}/{}", take_index + 1, raw_takes.len())
+            };
+            return Err(lock_failure_with_evidence(
+                &take_tag,
+                recorded_wav_path,
+                take_index,
+                &raw_takes[take_index],
+                analysis_sample_rate,
+                error,
+            ));
+        }
+        log::warn!(
+            "[{log_tag}] Dropped {} mislocked repeat take(s); continuing with {} locked takes",
+            lock_errors.len(),
+            surviving_takes.len(),
+        );
+    }
     // Ordinary chirpless sweeps have no correction: borrow the raw set instead
-    // of duplicating every take. Only mixed/actually corrected sets need the
-    // owned Vec interface required by the downstream averaging API.
-    let corrected_takes: Cow<'_, [Vec<f32>]> = if corrected_takes
-        .iter()
-        .all(|take| matches!(take, Cow::Borrowed(_)))
+    // of duplicating every take. Only mixed/actually corrected sets (or sets
+    // with dropped mislocked takes) need the owned Vec interface required by
+    // the downstream averaging API.
+    let corrected_takes: Cow<'_, [Vec<f32>]> = if lock_errors.is_empty()
+        && corrected_takes
+            .iter()
+            .all(|take| matches!(take, Cow::Borrowed(_)))
     {
         Cow::Borrowed(raw_takes)
     } else {
@@ -1200,7 +1345,7 @@ pub(super) fn analyze_sweep_takes(
             accepted,
         )?);
         accepted_count = accepted.len();
-        rejected_count = rejected.len();
+        rejected_count = rejected.len() + lock_errors.len();
         relevant_takes = accepted.clone();
         lag_for_quality = averaged.lag_estimates[accepted[0]];
 
