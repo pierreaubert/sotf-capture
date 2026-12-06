@@ -78,6 +78,111 @@ pub(super) fn spectral_coherence(
         .collect())
 }
 
+/// Estimate single-sweep magnitude-squared coherence from a periodic
+/// deconvolved impulse response by contrasting causal linear-IR energy against
+/// non-causal noise and wrapped harmonic-distortion energy.
+///
+/// Welch MSC on a single logarithmic sweep is degenerate ($\gamma^2 \approx 1$
+/// even under heavy noise) because each frequency occupies only one time
+/// segment. In the periodic deconvolved IR of length $N$, the causal region
+/// `[0..causal_len]` holds the linear room response plus noise while the
+/// non-causal tail `[causal_len..N]` holds only deconvolved noise and wrapped
+/// negative-lag Farina harmonics. Scaling the non-causal power spectrum by
+/// `causal_len / noncausal_len` yields the Bendat–Piersol estimate
+/// $\hat{\gamma}^2(f) = \max(P_{\text{causal}} - P_{\text{dist}}, 0) / P_{\text{causal}}$.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "FFT bin coordinates and smoothing widths use bounded f64/usize conversions."
+)]
+pub(super) fn deconvolved_ir_coherence(
+    full_ir: &[f64],
+    causal_len: usize,
+    sample_rate_hz: u32,
+    low_hz: f64,
+    high_hz: f64,
+) -> Result<Vec<(f64, f64)>, String> {
+    if sample_rate_hz == 0 {
+        return Err("coherence requires a positive sample rate".into());
+    }
+    if full_ir.len() < MIN_SEGMENT_SAMPLES || causal_len == 0 || causal_len >= full_ir.len() {
+        return Err("deconvolved IR lacks separate causal and non-causal regions".into());
+    }
+    let noncausal_len = full_ir.len() - causal_len;
+    if noncausal_len < MIN_SEGMENT_SAMPLES / 2 {
+        return Err("non-causal IR tail is too short for coherence estimation".into());
+    }
+    let fft_len = full_ir.len();
+    let bins = fft_len / 2 + 1;
+    let mut planner = FftPlanner::<f64>::new();
+    let fft = planner.plan_fft_forward(fft_len);
+
+    // Causal linear IR (zero-padded to fft_len) and non-causal noise/harmonics.
+    let mut causal_buf = vec![Complex64::default(); fft_len];
+    for (dst, &src) in causal_buf.iter_mut().zip(&full_ir[..causal_len]) {
+        dst.re = src;
+    }
+    fft.process(&mut causal_buf);
+
+    let mut noncausal_buf = vec![Complex64::default(); fft_len];
+    for (dst, &src) in noncausal_buf
+        .iter_mut()
+        .skip(causal_len)
+        .zip(&full_ir[causal_len..])
+    {
+        dst.re = src;
+    }
+    fft.process(&mut noncausal_buf);
+
+    let length_ratio = causal_len as f64 / noncausal_len as f64;
+    let mut p_causal = Vec::with_capacity(bins);
+    let mut p_dist = Vec::with_capacity(bins);
+    for bin in 0..bins {
+        p_causal.push(causal_buf[bin].norm_sqr());
+        p_dist.push(noncausal_buf[bin].norm_sqr() * length_ratio);
+    }
+
+    // Light local smoothing via prefix sums (half-width = max(4, 1/24-octave))
+    // suppresses single-bin Rayleigh variance without blurring narrow modes.
+    let mut prefix_c = Vec::with_capacity(bins + 1);
+    let mut prefix_d = Vec::with_capacity(bins + 1);
+    prefix_c.push(0.0);
+    prefix_d.push(0.0);
+    for bin in 0..bins {
+        prefix_c.push(prefix_c[bin] + p_causal[bin]);
+        prefix_d.push(prefix_d[bin] + p_dist[bin]);
+    }
+
+    let bin_hz = f64::from(sample_rate_hz) / fft_len as f64;
+    let start_bin = ((low_hz / bin_hz).ceil() as usize).clamp(1, bins.saturating_sub(1));
+    let end_bin = ((high_hz / bin_hz).floor() as usize).min(bins.saturating_sub(1));
+    if start_bin >= end_bin {
+        return Err("calibrated sweep band has too few FFT bins for coherence".into());
+    }
+    // Keep the exported sidecar compact (~2048 rows max) while preserving
+    // strictly increasing frequencies across [low_hz, high_hz].
+    let span = end_bin - start_bin + 1;
+    let stride = (span / 2048).max(1);
+    let mut grid = Vec::with_capacity(span / stride + 1);
+    let mut bin = start_bin;
+    while bin <= end_bin {
+        let half_width = ((bin as f64 * 0.03).round() as usize).clamp(4, 64);
+        let lo = bin.saturating_sub(half_width).max(start_bin);
+        let hi = (bin + half_width).min(end_bin);
+        let c = prefix_c[hi + 1] - prefix_c[lo];
+        let d = prefix_d[hi + 1] - prefix_d[lo];
+        let gamma = if c > 0.0 {
+            ((c - d).max(0.0) / c).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        grid.push((bin as f64 * bin_hz, gamma));
+        bin += stride;
+    }
+    Ok(grid)
+}
+
 /// Copy samples into a Hann-windowed complex buffer of equal length.
 #[expect(
     clippy::cast_precision_loss,
@@ -176,5 +281,26 @@ mod tests {
         assert!(spectral_coherence(&vec![0.1; 48000], &vec![0.1; 47999], 48000).is_err());
         assert!(spectral_coherence(&[0.1; 100], &[0.1; 100], 48000).is_err());
         assert!(spectral_coherence(&vec![0.1; 48000], &vec![0.1; 48000], 0).is_err());
+    }
+
+    #[test]
+    fn deconvolved_ir_coherence_distinguishes_clean_noisy_and_uncorrelated() {
+        let n = 16_384;
+        let causal_len = 4_096;
+        let mut clean = vec![0.0_f64; n];
+        clean[37] = 1.0;
+        let clean_grid = deconvolved_ir_coherence(&clean, causal_len, 48_000, 100.0, 10_000.0)
+            .unwrap();
+        assert!(mean_coherence(&clean_grid) > 0.999);
+
+        let raw_noise = noise(n, 42);
+        let pure_noise: Vec<f64> = raw_noise.iter().map(|&x| f64::from(x) * 0.01).collect();
+        let noise_grid =
+            deconvolved_ir_coherence(&pure_noise, causal_len, 48_000, 100.0, 10_000.0).unwrap();
+        assert!(
+            mean_coherence(&noise_grid) < 0.25,
+            "pure noise should yield low coherence, got {}",
+            mean_coherence(&noise_grid)
+        );
     }
 }

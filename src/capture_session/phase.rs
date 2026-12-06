@@ -114,25 +114,9 @@ pub(super) fn write_phase(
         .samples
         .get(layout.sweep_offset..end)
         .ok_or("invalid stimulus window")?;
-    let coherence_file =
-        match super::coherence::spectral_coherence(capture, reference, plan.sample_rate_hz) {
-            Ok(grid) => {
-                let name = format!("take-{index:03}-coherence.csv");
-                let mut text = String::from("frequency_hz,coherence\n");
-                for (frequency, gamma) in &grid {
-                    writeln!(text, "{frequency},{gamma}").map_err(|e| e.to_string())?;
-                }
-                std::fs::write(output.join(&name), text).map_err(|e| e.to_string())?;
-                Some(name)
-            }
-            Err(error) => {
-                log::warn!("take coherence unavailable: {error}");
-                None
-            }
-        };
-    let capture: Vec<_> = capture.iter().map(|&x| f64::from(x)).collect();
-    let reference: Vec<_> = reference.iter().map(|&x| f64::from(x)).collect();
-    let response = deconvolve_common_clock(&capture, &reference, plan.sample_rate_hz)?;
+    let capture_f64: Vec<_> = capture.iter().map(|&x| f64::from(x)).collect();
+    let reference_f64: Vec<_> = reference.iter().map(|&x| f64::from(x)).collect();
+    let response = deconvolve_common_clock(&capture_f64, &reference_f64, plan.sample_rate_hz)?;
     let compensation = MicrophoneCompensation::from_file(calibration)?;
     let low_hz = plan.sweep.start_hz.max(f64::from(
         *compensation
@@ -189,6 +173,36 @@ pub(super) fn write_phase(
         response.impulse_response.len()
     };
     let causal_ir = &response.impulse_response[..causal_len];
+
+    // Single-sweep coherence from causal linear IR vs non-causal noise +
+    // wrapped harmonic-distortion energy (avoids the degenerate γ²≡1 of Welch
+    // MSC on a single logarithmic sweep).
+    let coherence_result = if causal_len < response.impulse_response.len() {
+        super::coherence::deconvolved_ir_coherence(
+            &response.impulse_response,
+            causal_len,
+            plan.sample_rate_hz,
+            low_hz,
+            high_hz,
+        )
+    } else {
+        super::coherence::spectral_coherence(capture, reference, plan.sample_rate_hz)
+    };
+    let coherence_file = match coherence_result {
+        Ok(grid) => {
+            let name = format!("take-{index:03}-coherence.csv");
+            let mut text = String::from("frequency_hz,coherence\n");
+            for (frequency, gamma) in &grid {
+                writeln!(text, "{frequency},{gamma}").map_err(|e| e.to_string())?;
+            }
+            std::fs::write(output.join(&name), text).map_err(|e| e.to_string())?;
+            Some(name)
+        }
+        Err(error) => {
+            log::warn!("take coherence unavailable: {error}");
+            None
+        }
+    };
 
     let impulse_csv_file = format!("take-{index:03}-ir.csv");
     let artifacts = CapturePhaseArtifacts {
