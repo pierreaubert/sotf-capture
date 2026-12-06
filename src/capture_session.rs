@@ -133,6 +133,10 @@ pub struct CaptureTimingReference {
     pub sound_speed_m_s: f64,
     /// Upper bound on sound-speed error in meters per second.
     pub sound_speed_uncertainty_m_s: f64,
+    /// Measured electronic delay through the timing emitter's output chain in
+    /// milliseconds (DAC/DSP latency), subtracted alongside acoustic travel time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emitter_delay_calibration_ms: Option<f64>,
 }
 
 /// Session speed of sound for acoustic delay-to-distance conversion.
@@ -613,6 +617,14 @@ impl CaptureSessionPlan {
         }
         let sweep = &self.sweep;
         if let Some(reference) = &self.timing_reference {
+            if reference
+                .emitter_delay_calibration_ms
+                .is_some_and(|delay| !delay.is_finite() || !(0.0..=100.0).contains(&delay))
+            {
+                return Err(reject(
+                    "timing reference emitter delay calibration must be finite and within [0, 100] ms",
+                ));
+            }
             if reference.output_channel >= 64
                 || reference.position_m.iter().any(|v| !v.is_finite())
                 || !reference.position_uncertainty_mm.is_finite()

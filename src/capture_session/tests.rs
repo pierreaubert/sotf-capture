@@ -345,6 +345,7 @@ fn timing_emitter_prefers_declared_reference_over_first_source() {
         position_uncertainty_mm: 0.5,
         sound_speed_m_s: 343.0,
         sound_speed_uncertainty_m_s: 1.0,
+        emitter_delay_calibration_ms: None,
     });
     let fixed = declared.validate().unwrap();
     assert_eq!(timing_emitter_channel(&fixed), 5);

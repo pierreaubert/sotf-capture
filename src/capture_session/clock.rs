@@ -114,6 +114,10 @@ pub(crate) struct CaptureClockFit {
     pub first: TdoaEstimate,
     /// Clock mapping with the offset at stimulus sample zero.
     pub skew: ClockSkew,
+    /// Stimulus-clock sweep start offset for resampling bounds verification.
+    pub sweep_offset: usize,
+    /// Stimulus-clock end-chirp offset (end of sweep decay) for bounds verification.
+    pub end_chirp_offset: usize,
 }
 
 /// Fit both markers without resampling the take.
@@ -274,7 +278,10 @@ pub(crate) fn fit_capture_clock(
             let speed = emitter.sound_speed_m_s;
             let minimum_speed = speed - emitter.sound_speed_uncertainty_m_s;
             if distance.is_finite() && minimum_speed > 0.0 && speed.is_finite() {
-                skew.offset_samples -= distance / speed * config.sample_rate_hz * ratio;
+                let emitter_delay_s =
+                    emitter.emitter_delay_calibration_ms.unwrap_or(0.0) / 1000.0;
+                skew.offset_samples -=
+                    (distance / speed + emitter_delay_s) * config.sample_rate_hz * ratio;
                 let geometry_bound = ((mic_uncertainty_mm + emitter.position_uncertainty_mm)
                     / 1000.0
                     / minimum_speed
@@ -316,6 +323,8 @@ pub(crate) fn fit_capture_clock(
     let fit = CaptureClockFit {
         first: first_lag,
         skew,
+        sweep_offset: layout.sweep_offset,
+        end_chirp_offset: layout.end_chirp_offset,
     };
     (provenance, Some(fit))
 }
@@ -339,6 +348,36 @@ pub(crate) fn apply_clock_fit(
             samples: None,
         };
     };
+    // Verify that the fitted mapping keeps the active sweep + decay span inside
+    // the recorded buffer (plus half-filter margin) so the sinc resampler never
+    // silently zero-pads the tail or head of the measurement window.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "Capture buffer indices are bounded to 16M frames and fit exactly in f64."
+    )]
+    let out_of_bounds = {
+        const RESAMPLE_HALF_TAPS: f64 = 16.0;
+        let ratio = 1.0 + fit.skew.skew_ppm / 1e6;
+        let start_src = fit.skew.offset_samples + fit.sweep_offset as f64 * ratio;
+        let end_idx = fit.end_chirp_offset.saturating_sub(1);
+        let end_src = fit.skew.offset_samples + end_idx as f64 * ratio;
+        let max_src = recorded.len().saturating_sub(1) as f64;
+        !start_src.is_finite()
+            || !end_src.is_finite()
+            || start_src < RESAMPLE_HALF_TAPS
+            || end_src > max_src - RESAMPLE_HALF_TAPS
+    };
+    if out_of_bounds {
+        provenance.magnitude_only_reason = Some(
+            "fitted clock mapping exceeds recorded audio bounds during the sweep/decay window"
+                .into(),
+        );
+        provenance.residual_uncertainty_us = None;
+        return CorrectedCaptureClock {
+            provenance,
+            samples: None,
+        };
+    }
     let Some(samples) = resample_to_common_clock(recorded, &fit.skew, total_samples) else {
         provenance.magnitude_only_reason =
             Some("common-clock resampling refused the fitted mapping".into());

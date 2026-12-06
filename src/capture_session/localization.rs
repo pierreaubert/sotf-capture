@@ -3316,6 +3316,7 @@ mod tests {
             position_uncertainty_mm: 1.0,
             sound_speed_m_s: 345.0,
             sound_speed_uncertainty_m_s: 1.0,
+            emitter_delay_calibration_ms: None,
         });
         assert_eq!(resolve_sound_speed(&plan).2, "timing_reference");
     }
@@ -3859,6 +3860,7 @@ mod tests {
                 position_uncertainty_mm: 0.1,
                 sound_speed_m_s: golden.sound_speed_m_s,
                 sound_speed_uncertainty_m_s: 0.1,
+                emitter_delay_calibration_ms: None,
             });
         }
         if mode == HarnessMode::Loopback || mode == HarnessMode::Anchor {
