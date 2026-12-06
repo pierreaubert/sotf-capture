@@ -97,7 +97,7 @@ impl MonoWriter {
                 .map_err(|error| format!("cannot write capture WAV: {error}"))?;
             self.samples += 1;
             self.peak = self.peak.max(sample.abs());
-            self.clipped += usize::from(sample.abs() >= 1.0);
+            self.clipped += usize::from(sample.abs() >= crate::signal_recorder::misc::CLIP_THRESHOLD);
         }
         Ok(())
     }

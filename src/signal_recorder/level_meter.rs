@@ -185,22 +185,76 @@ impl CaptureLevelMeter {
     }
 
     #[cfg(feature = "capture-io")]
-    pub(crate) fn record_converted<T: cpal::Sample>(
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        reason = "Callback frame counts form an f64 RMS denominator; the meter deliberately publishes f32 levels."
+    )]
+    pub(crate) fn record_converted_channels<T: cpal::Sample>(
         &self,
         data: &[T],
-        channels: usize,
-        channel: usize,
+        hardware_channels: usize,
+        selected_channels: &[usize],
     ) where
         f32: cpal::FromSample<T>,
     {
-        if channels == 0 || channel >= channels || data.len() < channels {
+        if hardware_channels == 0 || selected_channels.is_empty() || data.len() < hardware_channels
+        {
             return;
         }
-        self.record_values(
-            data.len() / channels,
-            data.chunks_exact(channels)
-                .map(|frame| <f32 as cpal::FromSample<T>>::from_sample_(frame[channel])),
-        );
+        let frames = data.len() / hardware_channels;
+        let mut max_rms = 0.0f32;
+        let mut max_peak = 0.0f32;
+        let mut clipped = 0u64;
+        for &channel in selected_channels {
+            if channel >= hardware_channels {
+                continue;
+            }
+            let mut sum_sq = 0.0f64;
+            let mut peak = 0.0f32;
+            for frame in data.chunks_exact(hardware_channels) {
+                let sample = <f32 as cpal::FromSample<T>>::from_sample_(frame[channel]);
+                if !sample.is_finite() {
+                    clipped += 1;
+                    continue;
+                }
+                let abs = sample.abs();
+                if abs >= super::misc::CLIP_THRESHOLD {
+                    clipped += 1;
+                }
+                if abs > peak {
+                    peak = abs;
+                }
+                sum_sq += f64::from(sample) * f64::from(sample);
+            }
+            let rms = (sum_sq / frames as f64).sqrt() as f32;
+            if rms > max_rms {
+                max_rms = rms;
+            }
+            if peak > max_peak {
+                max_peak = peak;
+            }
+        }
+        if clipped > 0 {
+            self.clipped_samples.fetch_add(clipped, Ordering::Relaxed);
+        }
+        let rms_dbfs = if max_rms > 0.0 {
+            20.0 * max_rms.log10()
+        } else {
+            f32::NEG_INFINITY
+        };
+        let peak_dbfs = if max_peak > 0.0 {
+            20.0 * max_peak.log10()
+        } else {
+            f32::NEG_INFINITY
+        };
+        self.rms_dbfs_bits
+            .store(encode(rms_dbfs), Ordering::Relaxed);
+        self.peak_dbfs_bits
+            .store(encode(peak_dbfs), Ordering::Relaxed);
+        store_max(&self.peak_hold_dbfs_bits, peak_dbfs);
+        store_max(&self.max_rms_dbfs_bits, rms_dbfs);
+        self.blocks.fetch_add(1, Ordering::Relaxed);
     }
 
     #[expect(

@@ -395,7 +395,10 @@ pub(super) fn structured_quality_findings(analysis: QualityAnalysis<'_>) -> Vec<
         single_take,
     } = analysis;
     let mut findings = Vec::new();
-    let clipped_samples = recorded.iter().filter(|sample| sample.abs() >= 1.0).count();
+    let clipped_samples = recorded
+        .iter()
+        .filter(|sample| sample.abs() >= super::misc::CLIP_THRESHOLD)
+        .count();
     if clipped_samples > 0 {
         findings.push(QualityFinding {
             policy: QualityPolicy::SweepAnalysis,

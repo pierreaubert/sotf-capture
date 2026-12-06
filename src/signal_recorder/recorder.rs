@@ -163,9 +163,7 @@ where
     }
     let frames = data.len() / hardware_channels;
     if let Some(meter) = rings.meter {
-        for &channel in rings.channels {
-            meter.record_converted(data, hardware_channels, channel);
-        }
+        meter.record_converted_channels(data, hardware_channels, rings.channels);
     }
     for (index, &channel) in rings.channels.iter().enumerate() {
         let start = rings.continuity[index].begin(frames);
@@ -348,7 +346,7 @@ impl DrainState {
 pub struct CpalRecorder {
     log_tag: String,
     stream: Option<cpal::Stream>,
-    drain: std::sync::Mutex<DrainState>,
+    drain: std::cell::RefCell<DrainState>,
     counts: Vec<Arc<AtomicUsize>>,
     overruns: Arc<AtomicUsize>,
     failed: Arc<AtomicBool>,
@@ -378,7 +376,7 @@ impl CpalRecorder {
         Self {
             log_tag: log_tag.into(),
             stream: None,
-            drain: std::sync::Mutex::new(DrainState {
+            drain: std::cell::RefCell::new(DrainState {
                 consumers: Vec::new(),
                 buffers: Vec::new(),
             }),
@@ -628,7 +626,8 @@ impl SweepRecorder for CpalRecorder {
         log::debug!("[{tag}] Recording started");
 
         self.stream = Some(stream);
-        if let Ok(mut guard) = self.drain.lock() {
+        {
+            let mut guard = self.drain.borrow_mut();
             guard.consumers = consumers;
             guard.buffers = buffers;
         }
@@ -650,9 +649,7 @@ impl SweepRecorder for CpalRecorder {
     }
 
     fn check_health(&self) -> Result<(), String> {
-        if let Ok(mut guard) = self.drain.lock() {
-            guard.drain_available()?;
-        }
+        self.drain.borrow_mut().drain_available()?;
         if self.failed.load(Ordering::Acquire) {
             return Err("input audio stream failed".into());
         }
@@ -671,10 +668,7 @@ impl SweepRecorder for CpalRecorder {
             ));
         }
         let recorded_per_channel = {
-            let mut guard = self
-                .drain
-                .lock()
-                .map_err(|_| "capture drain lock poisoned".to_string())?;
+            let mut guard = self.drain.borrow_mut();
             guard.drain_available()?;
             guard.consumers.clear();
             std::mem::take(&mut guard.buffers)

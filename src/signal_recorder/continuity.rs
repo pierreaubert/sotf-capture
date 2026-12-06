@@ -71,7 +71,7 @@ impl Continuity {
     }
 
     pub fn invalidate(&self) {
-        self.invalid.store(true, Ordering::Relaxed);
+        self.invalid.store(true, Ordering::Release);
     }
 
     pub fn miss(&self, start: usize, frames: usize) {
@@ -79,11 +79,12 @@ impl Continuity {
             return;
         }
         self.lost.fetch_add(frames, Ordering::Relaxed);
-        let index = self.events.fetch_add(1, Ordering::Relaxed);
+        let index = self.events.load(Ordering::Relaxed);
         if let Some(slot) = self.slots.get(index) {
             slot.start.store(start, Ordering::Relaxed);
-            slot.frames.store(frames, Ordering::Release);
+            slot.frames.store(frames, Ordering::Relaxed);
         }
+        self.events.store(index.saturating_add(1), Ordering::Release);
     }
 
     pub(super) fn snapshot(&self) -> Snapshot {
@@ -102,7 +103,7 @@ impl Continuity {
         Snapshot {
             observed_frames: self.received.load(Ordering::Relaxed),
             missing_frames_per_channel: self.lost.load(Ordering::Relaxed),
-            invalid_block_or_stream_error: self.invalid.load(Ordering::Relaxed),
+            invalid_block_or_stream_error: self.invalid.load(Ordering::Acquire),
             omitted_intervals: events.saturating_sub(INTERVALS),
             intervals,
         }
