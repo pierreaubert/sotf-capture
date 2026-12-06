@@ -58,9 +58,14 @@ impl ChannelRecording {
         // " (pos 1 / mic 2)") so LFE detection works regardless of the
         // multi-mic / multi-position naming format.
         let base_name = name_lower
-            .find(" (")
+            .rfind(" (pos ")
+            .or_else(|| name_lower.rfind(" (mic "))
+            .or_else(|| name_lower.find(" ("))
             .map_or(name_lower.as_str(), |pos| &name_lower[..pos]);
-        let is_lfe = base_name == "lfe" || base_name == "sub";
+        let is_lfe = base_name == "lfe"
+            || base_name == "sub"
+            || base_name.starts_with("sub")
+            || base_name.starts_with("lfe");
         Self {
             channel_index,
             channel_name,

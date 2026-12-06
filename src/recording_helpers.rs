@@ -899,11 +899,40 @@ pub fn sanitize_recording_name(name: &str) -> String {
             }
         })
         .collect();
-
-    if safe.is_empty() {
-        "recording".to_string()
+    let trimmed = safe.trim_start_matches('-');
+    if trimmed.is_empty() {
+        return "recording".to_string();
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let is_windows_reserved = matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_windows_reserved {
+        format!("ch_{trimmed}")
     } else {
-        safe
+        trimmed.to_string()
     }
 }
 

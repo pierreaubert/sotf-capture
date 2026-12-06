@@ -55,6 +55,9 @@ impl ProbeCaptureState {
     /// Invalidate prior probe completions and return the new task generation.
     pub fn next_capture_generation(&mut self) -> u64 {
         self.capture_generation += 1;
+        self.results = None;
+        self.wav_path = None;
+        self.status = ProbeCaptureStatus::Idle;
         self.capture_generation
     }
 

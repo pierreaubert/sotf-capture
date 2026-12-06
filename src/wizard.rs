@@ -492,6 +492,12 @@ impl RecordingScreenModel {
         // without the other).
         self.ctc_reference_sweep_path = None;
         self.ctc_reference_sweep_duration_s = None;
+        // Invalidate auxiliary captures (probe, bass anchor, SPL calibration)
+        // whenever channel layout / devices / rate are reinitialized so stale
+        // results from an earlier configuration cannot leak into recordings.json.
+        self.probe_capture.next_capture_generation();
+        self.bass_anchor_capture.next_capture_generation();
+        self.spl_calibration_capture.next_capture_generation();
     }
 
     /// Position index (0-based) of the next pending recording.
@@ -525,15 +531,10 @@ impl RecordingScreenModel {
     /// whose `channel_index` (speaker) hasn't been started yet.
     #[must_use]
     pub fn next_channel_in_position(&self, pos: usize) -> Option<usize> {
-        let mut seen = std::collections::HashSet::new();
         self.channel_recordings
             .iter()
             .enumerate()
-            .find(|(_, r)| {
-                r.mic_position_index == pos
-                    && r.state == ChannelRecordingState::Empty
-                    && seen.insert(r.channel_index)
-            })
+            .find(|(_, r)| r.mic_position_index == pos && r.state == ChannelRecordingState::Empty)
             .map(|(idx, _)| idx)
     }
 
@@ -656,19 +657,27 @@ impl RecordingScreenModel {
         if !self.auto_record_remaining
             || self.capture_in_progress()
             || !self.review_needed_indices().is_empty()
+            || self.channel_recordings.iter().any(|r| {
+                r.mic_position_index == finished_position && r.state == ChannelRecordingState::Error
+            })
         {
             return BatchNextAction::Hold;
         }
         if let Some(idx) = self.next_channel_in_position(finished_position) {
             return BatchNextAction::StartChannel(idx);
         }
-        // No Empty entries left at `finished_position` (parked takes were
-        // excluded above): the position is complete.
+        if !self.position_complete(finished_position) {
+            return BatchNextAction::Hold;
+        }
+        // No Empty/Error/ReviewNeeded entries left at `finished_position`:
+        // the position is complete.
         let num_positions = self.recording_config.num_positions.max(1);
         if finished_position + 1 < num_positions {
             BatchNextAction::PromptMovePosition { finished_position }
-        } else {
+        } else if self.all_channels_recorded() {
             BatchNextAction::Save
+        } else {
+            BatchNextAction::Hold
         }
     }
 
@@ -812,55 +821,81 @@ impl RecordingScreenModel {
             // Translate the engine `ProbeDelayResults` into the
             // autoeq-local `ProbeResultsLegacy` mirror so the RoomConfig
             // JSON only depends on autoeq types.
-            probe_results: self.probe_capture.results.as_ref().map(|r| {
-                roomeq_model::ProbeResultsLegacy {
-                    channels: r
-                        .channels
-                        .iter()
-                        .map(|c| roomeq_model::ProbeChannelResultLegacy {
-                            channel_name: c.channel_name.clone(),
-                            channel_index: c.channel_index,
-                            arrival_ms: c.arrival_ms,
-                            gain_db: c.gain_db,
-                            snr_db: c.snr_db,
-                        })
-                        .collect(),
-                    sample_rate: r.sample_rate,
-                    alignment_delays_ms: r.alignment_delays_ms.clone(),
-                }
-            }),
-            probe_wav_relative: self
-                .probe_capture
-                .wav_path
-                .as_ref()
-                .and_then(|p| std::path::Path::new(p).file_name())
-                .map(|f| f.to_string_lossy().to_string()),
-            bass_anchor_results: self.bass_anchor_capture.results.as_ref().map(|r| {
-                roomeq_model::BassAnchorResultsLegacy {
-                    channels: r
-                        .channels
-                        .iter()
-                        .map(|c| roomeq_model::BassAnchorChannelResultLegacy {
-                            channel_name: c.channel_name.clone(),
-                            channel_index: c.channel_index,
-                            bass_anchor_phase_deg: c.bass_anchor_phase_deg,
-                            bass_anchor_magnitude: c.bass_anchor_magnitude,
-                            bass_anchor_stability_deg: c.bass_anchor_stability_deg,
-                            bass_anchor_loopback_phase_deg: c.bass_anchor_loopback_phase_deg,
-                            bass_anchor_coherence: c.bass_anchor_coherence,
-                        })
-                        .collect(),
-                    sample_rate: r.sample_rate,
-                    bass_freq_hz: r.bass_freq_hz,
-                    bass_duration_s: r.bass_duration_s,
-                }
-            }),
-            bass_anchor_wav_relative: self
-                .bass_anchor_capture
-                .wav_path
-                .as_ref()
-                .and_then(|p| std::path::Path::new(p).file_name())
-                .map(|f| f.to_string_lossy().to_string()),
+            probe_results: if matches!(
+                self.probe_capture.status,
+                crate::recording_types::ProbeCaptureStatus::Complete
+            ) {
+                self.probe_capture.results.as_ref().map(|r| {
+                    roomeq_model::ProbeResultsLegacy {
+                        channels: r
+                            .channels
+                            .iter()
+                            .map(|c| roomeq_model::ProbeChannelResultLegacy {
+                                channel_name: c.channel_name.clone(),
+                                channel_index: c.channel_index,
+                                arrival_ms: c.arrival_ms,
+                                gain_db: c.gain_db,
+                                snr_db: c.snr_db,
+                            })
+                            .collect(),
+                        sample_rate: r.sample_rate,
+                        alignment_delays_ms: r.alignment_delays_ms.clone(),
+                    }
+                })
+            } else {
+                None
+            },
+            probe_wav_relative: if matches!(
+                self.probe_capture.status,
+                crate::recording_types::ProbeCaptureStatus::Complete
+            ) {
+                self.probe_capture
+                    .wav_path
+                    .as_ref()
+                    .and_then(|p| std::path::Path::new(p).file_name())
+                    .map(|f| f.to_string_lossy().to_string())
+            } else {
+                None
+            },
+            bass_anchor_results: if matches!(
+                self.bass_anchor_capture.status,
+                crate::recording_types::BassAnchorCaptureStatus::Complete
+            ) {
+                self.bass_anchor_capture.results.as_ref().map(|r| {
+                    roomeq_model::BassAnchorResultsLegacy {
+                        channels: r
+                            .channels
+                            .iter()
+                            .map(|c| roomeq_model::BassAnchorChannelResultLegacy {
+                                channel_name: c.channel_name.clone(),
+                                channel_index: c.channel_index,
+                                bass_anchor_phase_deg: c.bass_anchor_phase_deg,
+                                bass_anchor_magnitude: c.bass_anchor_magnitude,
+                                bass_anchor_stability_deg: c.bass_anchor_stability_deg,
+                                bass_anchor_loopback_phase_deg: c.bass_anchor_loopback_phase_deg,
+                                bass_anchor_coherence: c.bass_anchor_coherence,
+                            })
+                            .collect(),
+                        sample_rate: r.sample_rate,
+                        bass_freq_hz: r.bass_freq_hz,
+                        bass_duration_s: r.bass_duration_s,
+                    }
+                })
+            } else {
+                None
+            },
+            bass_anchor_wav_relative: if matches!(
+                self.bass_anchor_capture.status,
+                crate::recording_types::BassAnchorCaptureStatus::Complete
+            ) {
+                self.bass_anchor_capture
+                    .wav_path
+                    .as_ref()
+                    .and_then(|p| std::path::Path::new(p).file_name())
+                    .map(|f| f.to_string_lossy().to_string())
+            } else {
+                None
+            },
             // GD-Opt v2 sweep metadata — only persisted when the stimulus
             // is actually a sweep generated through `capture_signal_params`
             // with these same values (B1). Clamped exactly like the engine's
@@ -886,8 +921,28 @@ impl RecordingScreenModel {
                 &self.channel_recordings,
             ),
             coherence_threshold: None,
-            bass_probe_freq_hz: Some(self.bass_anchor_capture.bass_freq_hz),
-            bass_probe_duration_s: Some(self.bass_anchor_capture.bass_duration_s),
+            bass_probe_freq_hz: matches!(
+                self.bass_anchor_capture.status,
+                crate::recording_types::BassAnchorCaptureStatus::Complete
+            )
+            .then(|| {
+                self.bass_anchor_capture
+                    .results
+                    .as_ref()
+                    .map_or(self.bass_anchor_capture.bass_freq_hz, |r| r.bass_freq_hz)
+            }),
+            bass_probe_duration_s: matches!(
+                self.bass_anchor_capture.status,
+                crate::recording_types::BassAnchorCaptureStatus::Complete
+            )
+            .then(|| {
+                self.bass_anchor_capture
+                    .results
+                    .as_ref()
+                    .map_or(self.bass_anchor_capture.bass_duration_s, |r| {
+                        r.bass_duration_s
+                    })
+            }),
             mic_phase_calibration_path: None,
             mic_phase_calibration_paths: None,
             spl_calibration: self.spl_calibration_capture.to_spl_calibration(),
@@ -947,7 +1002,14 @@ impl RecordingScreenModel {
             while paths.len() <= ch {
                 paths.push(None);
             }
-            paths[ch] = if val.is_empty() { None } else { Some(val) };
+            let trimmed = val.trim();
+            paths[ch] = if trimmed.is_empty() {
+                None
+            } else if trimmed.len() == val.len() {
+                Some(val)
+            } else {
+                Some(trimmed.to_string())
+            };
         }
     }
 
@@ -968,6 +1030,12 @@ impl RecordingScreenModel {
             cal.push(None);
         }
         cal.truncate(target);
+
+        let cal_data = &mut self.mic_calibration_data_per_channel;
+        while cal_data.len() < target {
+            cal_data.push(None);
+        }
+        cal_data.truncate(target);
     }
 
     /// How many fields are in the Save-step form given the current
@@ -1174,6 +1242,9 @@ mod tests {
             alignment_delays_ms: vec![0.0],
         });
         model.probe_capture.wav_path = Some("/tmp/session/probe.wav".to_string());
+        model.probe_capture.status = crate::recording_types::ProbeCaptureStatus::Complete;
+        model.bass_anchor_capture.status =
+            crate::recording_types::BassAnchorCaptureStatus::Complete;
         model.bass_anchor_capture.results = Some(BassAnchorResults {
             channels: vec![BassAnchorChannelResult {
                 channel_name: "L".to_string(),
