@@ -317,10 +317,38 @@ mod callback_tests {
 /// supports it; otherwise falls back to the device default rate and
 /// reports it so the caller resamples the reference.
 #[cfg(feature = "capture-io")]
+struct DrainState {
+    consumers: Vec<rtrb::Consumer<f32>>,
+    buffers: Vec<Vec<f32>>,
+}
+
+#[cfg(feature = "capture-io")]
+impl DrainState {
+    fn drain_available(&mut self) -> Result<(), String> {
+        for (consumer, buffer) in self.consumers.iter_mut().zip(self.buffers.iter_mut()) {
+            let slots = consumer.slots();
+            if slots == 0 {
+                continue;
+            }
+            if buffer.len().saturating_add(slots) > crate::limits::MAX_CAPTURE_FRAMES {
+                return Err("capture exceeded bounded input storage".into());
+            }
+            if let Ok(chunk) = consumer.read_chunk(slots) {
+                let (first, second) = chunk.as_slices();
+                buffer.extend_from_slice(first);
+                buffer.extend_from_slice(second);
+                chunk.commit_all();
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "capture-io")]
 pub struct CpalRecorder {
     log_tag: String,
     stream: Option<cpal::Stream>,
-    consumers: Vec<rtrb::Consumer<f32>>,
+    drain: std::sync::Mutex<DrainState>,
     counts: Vec<Arc<AtomicUsize>>,
     overruns: Arc<AtomicUsize>,
     failed: Arc<AtomicBool>,
@@ -337,7 +365,7 @@ impl std::fmt::Debug for CpalRecorder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CpalRecorder")
             .field("active", &self.stream.is_some())
-            .field("channels", &self.consumers.len())
+            .field("channels", &self.input_channels.len())
             .field("sample_rate", &self.sample_rate)
             .finish_non_exhaustive()
     }
@@ -350,7 +378,10 @@ impl CpalRecorder {
         Self {
             log_tag: log_tag.into(),
             stream: None,
-            consumers: Vec::new(),
+            drain: std::sync::Mutex::new(DrainState {
+                consumers: Vec::new(),
+                buffers: Vec::new(),
+            }),
             counts: Vec::new(),
             overruns: Arc::new(AtomicUsize::new(0)),
             failed: Arc::new(AtomicBool::new(false)),
@@ -486,21 +517,36 @@ impl SweepRecorder for CpalRecorder {
             "[{tag}] Recording from input channels {channels:?} (0-indexed) out of {hardware_input_channels} total channels at {input_sample_rate}Hz",
         );
 
-        // One lock-free ring per channel plus a shared overrun counter.
+        // One lock-free burst ring per channel (drained incrementally during
+        // check_health() into pre-allocated Vecs so slow playback startup or
+        // PipeWire connection delays cannot overrun the ring).
         let frames = (expected_duration_secs + 4.5) * f64::from(input_sample_rate);
         if !frames.is_finite() || frames <= 0.0 || frames > crate::limits::MAX_CAPTURE_FRAMES as f64
         {
             return Err("capture duration exceeds bounded input storage".into());
         }
-        let ring_capacity = capture_capacity(input_sample_rate, expected_duration_secs, 4.5);
-        crate::limits::capture_bytes(channels.len() * 2, ring_capacity, input_sample_rate, 0)?;
+        let expected_capacity = capture_capacity(input_sample_rate, expected_duration_secs, 4.5);
+        let ring_capacity = (input_sample_rate as usize * 4)
+            .max(16_384)
+            .min(expected_capacity.max(16_384));
+        crate::limits::capture_bytes(
+            channels.len(),
+            expected_capacity.saturating_add(ring_capacity),
+            input_sample_rate,
+            0,
+        )?;
         let mut producers = Vec::with_capacity(channels.len());
         let mut consumers = Vec::with_capacity(channels.len());
+        let mut buffers = Vec::with_capacity(channels.len());
         let mut counts = Vec::with_capacity(channels.len());
         for _ in channels {
             let (producer, consumer) = rtrb::RingBuffer::<f32>::new(ring_capacity);
             producers.push(producer);
             consumers.push(consumer);
+            let mut buf = Vec::new();
+            buf.try_reserve(expected_capacity)
+                .map_err(|e| format!("cannot allocate capture buffer: {e}"))?;
+            buffers.push(buf);
             counts.push(Arc::new(AtomicUsize::new(0)));
         }
         let counts_callback: Vec<Arc<AtomicUsize>> = counts.iter().map(Arc::clone).collect();
@@ -582,7 +628,10 @@ impl SweepRecorder for CpalRecorder {
         log::debug!("[{tag}] Recording started");
 
         self.stream = Some(stream);
-        self.consumers = consumers;
+        if let Ok(mut guard) = self.drain.lock() {
+            guard.consumers = consumers;
+            guard.buffers = buffers;
+        }
         self.counts = counts;
         self.overruns = overruns;
         self.failed = failed;
@@ -601,6 +650,9 @@ impl SweepRecorder for CpalRecorder {
     }
 
     fn check_health(&self) -> Result<(), String> {
+        if let Ok(mut guard) = self.drain.lock() {
+            guard.drain_available()?;
+        }
         if self.failed.load(Ordering::Acquire) {
             return Err("input audio stream failed".into());
         }
@@ -612,20 +664,22 @@ impl SweepRecorder for CpalRecorder {
     }
 
     fn stop(&mut self) -> Result<RecordedTake, String> {
-        use super::misc::drain_capture;
-
         if self.stream.take().is_none() {
             return Err(format!(
                 "[{}] Recorder stopped without a matching start",
                 self.log_tag
             ));
         }
-        let consumers = std::mem::take(&mut self.consumers);
-        let counts = std::mem::take(&mut self.counts);
-        let mut recorded_per_channel = Vec::with_capacity(consumers.len());
-        for (mut consumer, count) in consumers.into_iter().zip(counts.iter()) {
-            recorded_per_channel.push(drain_capture(&mut consumer, count.load(Ordering::Relaxed)));
-        }
+        let recorded_per_channel = {
+            let mut guard = self
+                .drain
+                .lock()
+                .map_err(|_| "capture drain lock poisoned".to_string())?;
+            guard.drain_available()?;
+            guard.consumers.clear();
+            std::mem::take(&mut guard.buffers)
+        };
+        let _ = std::mem::take(&mut self.counts);
         let dropped_samples = self.overruns.load(Ordering::Relaxed);
         if dropped_samples > 0 {
             log::warn!(

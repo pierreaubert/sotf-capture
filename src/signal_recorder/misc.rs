@@ -107,15 +107,6 @@ pub(super) fn capture_capacity(
     ((duration_secs + extra_tail_secs).max(1.0) * f64::from(sample_rate)).ceil() as usize
 }
 
-#[cfg(feature = "capture-io")]
-pub(super) fn drain_capture<T>(consumer: &mut rtrb::Consumer<T>, expected_len: usize) -> Vec<T> {
-    let mut out = Vec::with_capacity(expected_len);
-    while let Ok(sample) = consumer.pop() {
-        out.push(sample);
-    }
-    out
-}
-
 /// Wrap a low-level audio device/stream error with actionable guidance (C3).
 ///
 /// cpal surfaces permission denials, busy devices and missing devices as
