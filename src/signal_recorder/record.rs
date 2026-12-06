@@ -118,38 +118,37 @@ pub(super) fn resample_reference_signal(
     padded.extend_from_slice(signal);
     padded.resize(padded_len, 0.0);
     let (chunks, _) = padded.as_chunks::<CHUNK_SIZE>();
+    let out_max = resampler.output_frames_max();
+    let mut input_buf = vec![vec![0.0f32; CHUNK_SIZE]];
+    let mut output_buf = vec![vec![0.0f32; out_max]];
     for chunk in chunks {
-        let input = vec![chunk.to_vec()];
-        let input_adapter = SequentialSliceOfVecs::new(&input, 1, CHUNK_SIZE)
+        input_buf[0].copy_from_slice(chunk);
+        let input_adapter = SequentialSliceOfVecs::new(&input_buf, 1, CHUNK_SIZE)
             .map_err(|e| format!("Resampling failed: {e:?}"))?;
-        let mut output = vec![vec![0.0f32; resampler.output_frames_max()]];
-        let mut output_adapter =
-            SequentialSliceOfVecs::new_mut(&mut output, 1, resampler.output_frames_max())
-                .map_err(|e| format!("Resampling failed: {e:?}"))?;
+        let mut output_adapter = SequentialSliceOfVecs::new_mut(&mut output_buf, 1, out_max)
+            .map_err(|e| format!("Resampling failed: {e:?}"))?;
         let (_, produced) = resampler
             .process_into_buffer(&input_adapter, &mut output_adapter, None)
             .map_err(|e| format!("Resampling failed: {e:?}"))?;
-        output_samples.extend_from_slice(&output[0][..produced]);
+        output_samples.extend_from_slice(&output_buf[0][..produced]);
     }
 
     // Feed silence until rubato has emitted the complete valid tail. Trimming
     // its output-domain filter delay then aligns sample zero while retaining
     // exactly the duration represented by the original reference.
-    let zero_input = vec![vec![0.0f32; CHUNK_SIZE]];
+    input_buf[0].fill(0.0);
     while output_samples.len() < aligned_end {
-        let input_adapter = SequentialSliceOfVecs::new(&zero_input, 1, CHUNK_SIZE)
+        let input_adapter = SequentialSliceOfVecs::new(&input_buf, 1, CHUNK_SIZE)
             .map_err(|e| format!("Resampling failed: {e:?}"))?;
-        let mut output = vec![vec![0.0f32; resampler.output_frames_max()]];
-        let mut output_adapter =
-            SequentialSliceOfVecs::new_mut(&mut output, 1, resampler.output_frames_max())
-                .map_err(|e| format!("Resampling failed: {e:?}"))?;
+        let mut output_adapter = SequentialSliceOfVecs::new_mut(&mut output_buf, 1, out_max)
+            .map_err(|e| format!("Resampling failed: {e:?}"))?;
         let (_, produced) = resampler
             .process_into_buffer(&input_adapter, &mut output_adapter, None)
             .map_err(|e| format!("Resampling failed: {e:?}"))?;
         if produced == 0 {
             return Err("Resampler made no progress while draining its filter tail".to_string());
         }
-        output_samples.extend_from_slice(&output[0][..produced]);
+        output_samples.extend_from_slice(&output_buf[0][..produced]);
     }
 
     Ok(output_samples[filter_delay..aligned_end].to_vec())

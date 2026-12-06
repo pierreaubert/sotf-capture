@@ -209,21 +209,29 @@ pub fn write_analysis_csv_extended(
         return Err("Cannot write CSV: Analysis result has no frequency points!".to_string());
     }
 
-    let mut file = std::fs::File::create(output_path)
+    let file = std::fs::File::create(output_path)
         .map_err(|e| format!("Failed to create CSV file: {e}"))?;
+    let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
 
     // The first eight columns mirror math-dsp's write_analysis_csv exactly.
-    let mut header =
-        "frequency_hz,spl_db,phase_deg,thd_percent,rt60_ms,c50_db,c80_db,group_delay_ms"
-            .to_string();
+    writer
+        .write_all(b"frequency_hz,spl_db,phase_deg,thd_percent,rt60_ms,c50_db,c80_db,group_delay_ms")
+        .map_err(|e| format!("Failed to write header: {e}"))?;
     if coherence.is_some() {
-        header.push_str(",coherence");
+        writer
+            .write_all(b",coherence")
+            .map_err(|e| format!("Failed to write header: {e}"))?;
     }
     if noise_floor_db.is_some() {
-        header.push_str(",noise_floor_db");
+        writer
+            .write_all(b",noise_floor_db")
+            .map_err(|e| format!("Failed to write header: {e}"))?;
     }
-    writeln!(file, "{header}").map_err(|e| format!("Failed to write header: {e}"))?;
+    writer
+        .write_all(b"\n")
+        .map_err(|e| format!("Failed to write header: {e}"))?;
 
+    let mut row = String::with_capacity(128);
     for i in 0..result.frequencies.len() {
         let freq = result.frequencies[i];
         let mut spl = result.spl_db[i];
@@ -237,27 +245,36 @@ pub fn write_analysis_csv_extended(
         // measured at this frequency. Write an explicit NaN marker instead
         // of fabricating a clean 0% result; the shared CSV reader accepts
         // it and downstream finite-value checks can keep it unavailable.
-        let fmt_opt = |series: &[f32], decimals: usize| -> String {
-            series.get(i).copied().filter(|v| v.is_finite()).map_or_else(
-                || "NaN".to_string(),
-                |value| format!("{value:.decimals$}"),
-            )
-        };
-        let thd = fmt_opt(&result.thd_percent, 6);
-        let rt60 = fmt_opt(&result.rt60_ms, 3);
-        let c50 = fmt_opt(&result.clarity_c50_db, 3);
-        let c80 = fmt_opt(&result.clarity_c80_db, 3);
-        let gd = fmt_opt(&result.excess_group_delay_ms, 6);
-
-        let mut row = format!("{freq:.6},{spl:.3},{phase:.6},{thd},{rt60},{c50},{c80},{gd}");
+        row.clear();
+        let _ = write!(row, "{freq:.6},{spl:.3},{phase:.6}");
+        for (series, decimals) in [
+            (result.thd_percent.as_slice(), 6usize),
+            (result.rt60_ms.as_slice(), 3),
+            (result.clarity_c50_db.as_slice(), 3),
+            (result.clarity_c80_db.as_slice(), 3),
+            (result.excess_group_delay_ms.as_slice(), 6),
+        ] {
+            match series.get(i).copied().filter(|v| v.is_finite()) {
+                Some(value) => {
+                    let _ = write!(row, ",{value:.decimals$}");
+                }
+                None => row.push_str(",NaN"),
+            }
+        }
         if let Some(values) = coherence {
             let _ = write!(row, ",{:.4}", values[i]);
         }
         if let Some(values) = noise_floor_db {
             let _ = write!(row, ",{:.3}", values[i]);
         }
-        writeln!(file, "{row}").map_err(|e| format!("Failed to write data: {e}"))?;
+        row.push('\n');
+        writer
+            .write_all(row.as_bytes())
+            .map_err(|e| format!("Failed to write data: {e}"))?;
     }
+    writer
+        .flush()
+        .map_err(|e| format!("Failed to flush CSV file: {e}"))?;
 
     Ok(())
 }
