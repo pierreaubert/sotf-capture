@@ -349,28 +349,118 @@ impl RecordingScreenModel {
             )
     }
 
+    /// Fast streaming hash of capture-affecting inputs, excluding progress,
+    /// review and save metadata (zero JSON DOM allocation on the UI render path).
+    #[must_use]
+    pub fn capture_input_hash(&self) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        struct HashWriter<'a>(&'a mut DefaultHasher);
+        impl std::io::Write for HashWriter<'_> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.write(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut hasher = DefaultHasher::new();
+        let _ = serde_json::to_writer(HashWriter(&mut hasher), &self.playback_config);
+        let _ = serde_json::to_writer(HashWriter(&mut hasher), &self.recording_config);
+        self.mic_calibration_path.hash(&mut hasher);
+        self.mic_calibration_paths.hash(&mut hasher);
+        std::mem::discriminant(&self.signal_type).hash(&mut hasher);
+        self.signal_duration_secs.to_bits().hash(&mut hasher);
+        self.signal_level_db.to_bits().hash(&mut hasher);
+        self.sweep_start_freq.to_bits().hash(&mut hasher);
+        self.sweep_end_freq.to_bits().hash(&mut hasher);
+        self.bass_octave_duration_s.to_bits().hash(&mut hasher);
+        self.pre_silence_s.to_bits().hash(&mut hasher);
+        self.post_silence_s.map(f32::to_bits).hash(&mut hasher);
+        self.num_sweeps.hash(&mut hasher);
+        self.channel_recordings.len().hash(&mut hasher);
+        for take in &self.channel_recordings {
+            take.channel_index.hash(&mut hasher);
+            take.mic_index.hash(&mut hasher);
+            take.mic_position_index.hash(&mut hasher);
+            take.sweep_start_freq.to_bits().hash(&mut hasher);
+            take.sweep_end_freq.to_bits().hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
     /// Capture-affecting input identity, excluding progress, review and save metadata.
     #[must_use]
     pub fn capture_input_snapshot(&self) -> serde_json::Value {
-        serde_json::json!({
-            "playback": self.playback_config,
-            "recording": self.recording_config,
-            "calibration": self.mic_calibration_path,
-            "calibrations": self.mic_calibration_paths,
-            "signal": format!("{:?}", self.signal_type),
-            "duration": self.signal_duration_secs,
-            "level": self.signal_level_db,
-            "start_hz": self.sweep_start_freq,
-            "end_hz": self.sweep_end_freq,
-            "bass_duration": self.bass_octave_duration_s,
-            "pre_silence": self.pre_silence_s,
-            "post_silence": self.post_silence_s,
-            "sweeps": self.num_sweeps,
-            "take_ranges": self.channel_recordings.iter().map(|take| (
-                take.channel_index, take.mic_index, take.mic_position_index,
-                take.sweep_start_freq, take.sweep_end_freq,
-            )).collect::<Vec<_>>(),
-        })
+        serde_json::Value::from(self.capture_input_hash())
+    }
+
+    /// Fast streaming hash of the session metadata and file references written by Save.
+    #[must_use]
+    pub fn save_input_hash(&self) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        struct HashWriter<'a>(&'a mut DefaultHasher);
+        impl std::io::Write for HashWriter<'_> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.write(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut hasher = DefaultHasher::new();
+        self.capture_input_hash().hash(&mut hasher);
+        self.safe_save_name().hash(&mut hasher);
+        self.setup_description.hash(&mut hasher);
+        self.recording_directory.hash(&mut hasher);
+        self.recording_base_directory.hash(&mut hasher);
+        for value in [
+            self.room_width_input,
+            self.room_depth_input,
+            self.room_height_input,
+        ] {
+            self.room_dimension_unit
+                .to_meters(value)
+                .to_bits()
+                .hash(&mut hasher);
+        }
+        self.channel_recordings.len().hash(&mut hasher);
+        for take in &self.channel_recordings {
+            take.channel_index.hash(&mut hasher);
+            take.channel_name.hash(&mut hasher);
+            take.mic_index.hash(&mut hasher);
+            take.mic_position_index.hash(&mut hasher);
+            take.result
+                .as_ref()
+                .and_then(|result| result.csv_path.as_ref())
+                .hash(&mut hasher);
+            take.result
+                .as_ref()
+                .and_then(|result| result.wav_path.as_ref())
+                .hash(&mut hasher);
+        }
+        std::mem::discriminant(&self.probe_capture.status).hash(&mut hasher);
+        self.probe_capture.wav_path.hash(&mut hasher);
+        std::mem::discriminant(&self.bass_anchor_capture.status).hash(&mut hasher);
+        self.bass_anchor_capture.wav_path.hash(&mut hasher);
+        std::mem::discriminant(&self.spl_calibration_capture.status).hash(&mut hasher);
+        let _ = serde_json::to_writer(
+            HashWriter(&mut hasher),
+            &self.spl_calibration_capture.to_spl_calibration(),
+        );
+        let _ = serde_json::to_writer(HashWriter(&mut hasher), &self.transfer_matrix_loopbacks);
+        self.ctc_reference_sweep_path.hash(&mut hasher);
+        self.ctc_reference_sweep_duration_s
+            .map(f32::to_bits)
+            .hash(&mut hasher);
+        hasher.finish()
     }
 
     /// Identity of the session metadata and file references written by Save.
@@ -378,22 +468,7 @@ impl RecordingScreenModel {
     /// do not serialize large waveform buffers on the UI render path.
     #[must_use]
     pub fn save_input_snapshot(&self) -> serde_json::Value {
-        serde_json::json!({
-            "capture": self.capture_input_snapshot(),
-            "configuration": self.build_recording_configuration(self.recording_directory.as_deref()),
-            "name": self.safe_save_name(),
-            "room_dimension_inputs_m": ([self.room_width_input, self.room_depth_input, self.room_height_input]
-                .map(|value| self.room_dimension_unit.to_meters(value))),
-            "base_directory": self.recording_base_directory,
-            "takes": self.channel_recordings.iter().map(|take| (
-                take.channel_index, &take.channel_name, take.mic_index, take.mic_position_index,
-                take.result.as_ref().and_then(|result| result.csv_path.as_ref()),
-                take.result.as_ref().and_then(|result| result.wav_path.as_ref()),
-            )).collect::<Vec<_>>(),
-            "loopbacks": self.transfer_matrix_loopbacks,
-            "ctc_reference": self.ctc_reference_sweep_path,
-            "ctc_duration": self.ctc_reference_sweep_duration_s,
-        })
+        serde_json::Value::from(self.save_input_hash())
     }
 
     /// Filesystem-safe name used for the saved recording directory and
