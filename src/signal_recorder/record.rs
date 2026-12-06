@@ -1139,13 +1139,21 @@ pub(super) fn analyze_sweep_takes(
         },
         ..lag_for_quality
     };
-    let analysis = analyze_recording_with_lag(
+    let mut analysis = analyze_recording_with_lag(
         recorded_wav_path,
         analysis_reference,
         analysis_sample_rate,
         sweep_range,
         analysis_lag,
     )?;
+    // Apply microphone compensation directly to the in-memory analysis so
+    // callers (UI, quality checks, retakes) observe the exact same calibrated
+    // SPL curve as the CSV written to disk.
+    if let Some(comp) = compensation {
+        for (freq, spl) in analysis.frequencies.iter().zip(analysis.spl_db.iter_mut()) {
+            *spl -= comp.interpolate_at(*freq);
+        }
+    }
 
     let single_snr_windows = single_take.then(|| {
         (
@@ -1196,13 +1204,20 @@ pub(super) fn analyze_sweep_takes(
         interpolate_log_frequency_grid(freqs, values, &analysis.frequencies)
     });
     let noise_floor_column = noise_floor_grid.as_ref().map(|(freqs, values)| {
-        interpolate_log_frequency_grid(freqs, values, &analysis.frequencies)
+        let mut interpolated =
+            interpolate_log_frequency_grid(freqs, values, &analysis.frequencies);
+        if let Some(comp) = compensation {
+            for (freq, floor) in analysis.frequencies.iter().zip(interpolated.iter_mut()) {
+                *floor -= comp.interpolate_at(*freq);
+            }
+        }
+        interpolated
     });
     check_cancel()?;
     write_analysis_csv_extended(
         &analysis,
         output_csv_path,
-        compensation,
+        None,
         coherence_column.as_deref(),
         noise_floor_column.as_deref(),
     )?;
@@ -1349,6 +1364,16 @@ pub fn record_and_analyze_with_recorder(
         }
         n => n as usize,
     };
+    // Validate and load microphone compensation before opening audio devices
+    // so a malformed calibration file fails immediately rather than after
+    // recording all sweeps.
+    let compensation = if let Some(comp_path) = microphone_compensation_path {
+        log::info!("[record_and_analyze] Loading microphone compensation from {comp_path:?}");
+        Some(MicrophoneCompensation::from_file(Path::new(comp_path))?)
+    } else {
+        None
+    };
+
     super::wake::wake_audio_chain(
         playback,
         recorder,
@@ -1419,14 +1444,6 @@ pub fn record_and_analyze_with_recorder(
         }
         takes.push(take.recorded);
     }
-
-    // Load microphone compensation if provided
-    let compensation = if let Some(comp_path) = microphone_compensation_path {
-        log::info!("[record_and_analyze] Loading microphone compensation from {comp_path:?}");
-        Some(MicrophoneCompensation::from_file(Path::new(comp_path))?)
-    } else {
-        None
-    };
 
     analyze_sweep_takes(
         recorded_wav_path,
@@ -1575,6 +1592,18 @@ pub fn record_and_analyze_with_multi_recorder(
         n => n as usize,
     };
 
+    // Validate and load all microphone calibration files before opening audio
+    // streams so bad files fail fast rather than after recording all sweeps.
+    let compensations: Vec<Option<MicrophoneCompensation>> = mic_calibrations
+        .iter()
+        .map(|entry| {
+            entry
+                .as_deref()
+                .map(|comp_path| MicrophoneCompensation::from_file(Path::new(comp_path)))
+                .transpose()
+        })
+        .collect::<Result<_, _>>()?;
+
     // Wake the chain once on the first mic: streaming one channel proves
     // the input device is up for all of them.
     if let Some(&first_input) = input_channels.first() {
@@ -1656,14 +1685,7 @@ pub fn record_and_analyze_with_multi_recorder(
 
     // --- Analyze each mic channel independently ---
     let mut results = Vec::with_capacity(num_mics);
-    for mic_i in 0..num_mics {
-        // Load mic compensation
-        let compensation = if let Some(Some(comp_path)) = mic_calibrations.get(mic_i) {
-            Some(MicrophoneCompensation::from_file(Path::new(comp_path))?)
-        } else {
-            None
-        };
-
+    for (mic_i, compensation) in compensations.iter().enumerate() {
         let lag_tag = format!("record_and_analyze_multi mic {mic_i}");
         results.push(analyze_sweep_takes(
             &recorded_wav_paths[mic_i],

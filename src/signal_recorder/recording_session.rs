@@ -219,7 +219,7 @@ pub fn reprocess_recordings(
     reference_signal: &[f32],
     mic_compensation_path: Option<&Path>,
 ) -> Result<RecordingSession, String> {
-    use math_audio_dsp::analysis::{MicrophoneCompensation, analyze_recording, write_analysis_csv};
+    use math_audio_dsp::analysis::{MicrophoneCompensation, analyze_recording};
 
     validate_paths(session_dir, session)?;
     if reference_signal.is_empty()
@@ -323,10 +323,30 @@ pub fn reprocess_recordings(
         // Analyze a bounded private snapshot, so a concurrent link replacement
         // cannot redirect the analysis library's later path-based read.
         let wav_snapshot = snapshot(&wav_path, crate::artifacts::MAX_AUDIO_BYTES)?;
+        let wav_rate = hound::WavReader::open(wav_snapshot.path())
+            .map_or(session.sample_rate, |reader| reader.spec().sample_rate);
+        let analysis_ref: std::borrow::Cow<'_, [f32]> = if wav_rate == session.sample_rate {
+            std::borrow::Cow::Borrowed(reference_signal)
+        } else {
+            match super::record::resample_reference_signal(
+                reference_signal,
+                session.sample_rate,
+                wav_rate,
+            ) {
+                Ok(resampled) => std::borrow::Cow::Owned(resampled),
+                Err(e) => {
+                    let mut failed_channel = channel_info.clone();
+                    failed_channel.success = false;
+                    failed_channel.error = Some(format!("Failed to resample reference: {e}"));
+                    updated_session.channels.push(failed_channel);
+                    continue;
+                }
+            }
+        };
         match analyze_recording(
             wav_snapshot.path(),
-            reference_signal,
-            session.sample_rate,
+            &analysis_ref,
+            wav_rate,
             session.sweep_range,
         ) {
             Ok(analysis) => {
@@ -335,7 +355,13 @@ pub fn reprocess_recordings(
                 let write_csv = || -> Result<(), String> {
                     let temporary =
                         tempfile::NamedTempFile::new_in(session_dir).map_err(|e| e.to_string())?;
-                    write_analysis_csv(&analysis, temporary.path(), channel_compensation.as_ref())?;
+                    super::write::write_analysis_csv_extended(
+                        &analysis,
+                        temporary.path(),
+                        channel_compensation.as_ref(),
+                        None,
+                        None,
+                    )?;
                     temporary.persist(&csv_path).map_err(|e| e.to_string())?;
                     Ok(())
                 };

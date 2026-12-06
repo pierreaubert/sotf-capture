@@ -359,8 +359,8 @@ fn record_signal(
     use sotf_capture::recording_helpers::{capture_signal_params, summarize_take_quality};
     use sotf_capture::signal_recorder::{
         DEFAULT_MLS_ORDER, SignalParams, SignalType, generate_output_filenames_stereo,
-        generate_signal, parse_channel_list, prepare_measurement_signal, prepare_signal,
-        record_and_analyze_with_multi_recorder, validate_signal_params, write_temp_wav,
+        parse_channel_list, prepare_measurement_signal,
+        record_and_analyze_with_multi_recorder, write_temp_wav,
     };
     use std::str::FromStr;
 
@@ -447,31 +447,15 @@ fn record_signal(
         SignalType::Stipa => SignalParams::Stipa,
     };
 
-    // Playback pre-compensation (sweeps only) runs between generation and
-    // `prepare_signal`; every other path shares `prepare_measurement_signal`.
-    let pre_compensation = match microphone_compensation {
-        Some(ref path) => {
-            use std::path::Path;
-            let compensation =
-                math_audio_dsp::analysis::MicrophoneCompensation::from_file(Path::new(path))?;
-            if signal_type == SignalType::Sweep {
-                Some(compensation)
-            } else {
-                None
-            }
-        }
-        None => None,
-    };
-    let prepared_signal = match pre_compensation {
-        Some(ref compensation) => {
-            validate_signal_params(signal_type, &params, duration, sample_rate)?;
-            let raw_signal = generate_signal(signal_type, &params, duration, sample_rate)?;
-            let compensated =
-                compensation.apply_to_sweep(&raw_signal, start_freq, end_freq, sample_rate, true);
-            prepare_signal(compensated, sample_rate)
-        }
-        None => prepare_measurement_signal(signal_type, &params, duration, sample_rate)?,
-    };
+    // Validate any default microphone calibration file upfront before opening
+    // audio devices. Calibration is applied post-deconvolution (never by
+    // pre-warping the playback sweep, which both clips the DAC and cancels out
+    // in Y(f)/X(f)).
+    if let Some(ref path) = microphone_compensation {
+        let _ =
+            math_audio_dsp::analysis::MicrophoneCompensation::from_file(std::path::Path::new(path))?;
+    }
+    let prepared_signal = prepare_measurement_signal(signal_type, &params, duration, sample_rate)?;
 
     for (index, &send_ch) in send_to_channels.iter().enumerate() {
         let (wav_paths, csv_paths): (Vec<_>, Vec<_>) = record_from_channels
