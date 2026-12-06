@@ -1,9 +1,8 @@
 #[cfg(target_os = "linux")]
 use super::classify::pcm_role_rank;
 use super::classify::{DeviceClass, classify_device};
-use super::device::device_matches;
 use super::misc::format_to_string;
-use cpal::traits::{DeviceTrait, HostTrait};
+use cpal::traits::DeviceTrait;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
@@ -68,20 +67,8 @@ pub fn set_audio_device(
     config: AudioConfig,
     audio_state: &SharedAudioState,
 ) -> Result<String, String> {
-    let host = cpal::default_host();
-
-    // Find the device by ID or name
-    let device = if is_input {
-        host.input_devices()
-            .map_err(|e| format!("Failed to enumerate input devices: {e}"))?
-            .find(|d| device_matches(d, &device_identifier))
-    } else {
-        host.output_devices()
-            .map_err(|e| format!("Failed to enumerate output devices: {e}"))?
-            .find(|d| device_matches(d, &device_identifier))
-    };
-
-    let device = device.ok_or_else(|| format!("Device '{device_identifier}' not found"))?;
+    let host = super::get::get_host_for_device(Some(&device_identifier));
+    let device = super::find::find_device(&host, &device_identifier, is_input)?;
 
     // Validate the configuration against device capabilities
     let config_valid = if is_input {

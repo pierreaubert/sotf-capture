@@ -1,7 +1,6 @@
 #[cfg(target_os = "linux")]
 mod alsa_error_handler;
 mod classify;
-mod device;
 mod filter;
 mod find;
 mod get;

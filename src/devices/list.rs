@@ -13,10 +13,16 @@ pub fn list_asio_devices() -> Vec<String> {
     match cpal::host_from_id(cpal::HostId::Asio) {
         Ok(host) => {
             let mut devices = Vec::new();
-            if let Ok(output_devices) = host.output_devices() {
-                for device in output_devices {
-                    if let Ok(desc) = device.description() {
-                        devices.push(format!("{}{}", ASIO_DEVICE_PREFIX, desc.name()));
+            let mut seen = std::collections::HashSet::new();
+            for list in [host.output_devices().ok(), host.input_devices().ok()] {
+                if let Some(iter) = list {
+                    for device in iter {
+                        if let Ok(desc) = device.description() {
+                            let label = format!("{}{}", ASIO_DEVICE_PREFIX, desc.name());
+                            if seen.insert(label.clone()) {
+                                devices.push(label);
+                            }
+                        }
                     }
                 }
             }

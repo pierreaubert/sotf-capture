@@ -302,12 +302,12 @@ pub fn stream_live_levels(
         });
     }
     #[cfg(not(all(target_os = "windows", feature = "asio")))]
-    if config.input_device.starts_with("ASIO:") {
+    if crate::devices::is_asio_device(&config.input_device) {
         return Err("ASIO monitoring requires Windows and the asio feature".into());
     }
     let host = crate::devices::get_host_for_device(Some(&config.input_device));
     #[cfg(all(target_os = "windows", feature = "asio"))]
-    if config.input_device.starts_with("ASIO:") && host.id() != cpal::HostId::Asio {
+    if crate::devices::is_asio_device(&config.input_device) && host.id() != cpal::HostId::Asio {
         return Err("requested ASIO host is unavailable".into());
     }
     let devices: Vec<_> = host
@@ -326,10 +326,7 @@ pub fn stream_live_levels(
             )
         })
         .collect();
-    let selector = config
-        .input_device
-        .strip_prefix("ASIO:")
-        .unwrap_or(&config.input_device);
+    let selector = crate::devices::strip_asio_prefix(&config.input_device);
     let index = exact_device_index(&identities, selector)?;
     let device = &devices[index];
     let supported = device
@@ -451,7 +448,11 @@ pub fn stream_live_levels(
         dropped_samples: dropped.load(Ordering::Relaxed),
         incomplete_samples: samples.len() + consumer.slots(),
         elapsed_secs,
-        emitted_frames_per_second: sequence as f64 / elapsed_secs,
+        emitted_frames_per_second: if elapsed_secs > 0.0 {
+            sequence as f64 / elapsed_secs
+        } else {
+            0.0
+        },
         cancelled: cancel.load(Ordering::Relaxed),
     })
 }

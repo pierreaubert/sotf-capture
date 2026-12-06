@@ -1,7 +1,5 @@
 use super::classify::{has_software_pcm_signature, is_plausible_sample_rate};
-use super::device::device_matches;
-use super::device::device_matches_str;
-use super::find::find_real_output_device;
+use super::find::{find_device, find_real_output_device};
 use super::is::is_asio_device;
 use super::misc::format_to_string;
 use super::strip::strip_asio_prefix;
@@ -451,14 +449,11 @@ pub fn list_input_devices() -> Result<Vec<AudioDevice>, String> {
 /// Sorted Vec of supported sample rates, or None if device not found
 #[must_use]
 pub fn get_device_supported_sample_rates(device_identifier: Option<&str>) -> Option<Vec<u32>> {
-    let host = cpal::default_host();
+    let host = get_host_for_device(device_identifier);
 
     // Find the device
     let device = if let Some(identifier) = device_identifier {
-        // Look for specific device by ID or name
-        host.output_devices()
-            .ok()?
-            .find(|d| device_matches_str(d, identifier))
+        find_device(&host, identifier, false).ok()
     } else {
         // Use default device
         host.default_output_device()
@@ -506,35 +501,22 @@ pub fn get_device_supported_sample_rates(device_identifier: Option<&str>) -> Opt
 /// The device's current sample rate, or None if device not found
 #[must_use]
 pub fn get_device_current_sample_rate(device_identifier: Option<&str>) -> Option<u32> {
-    let host = cpal::default_host();
+    let host = get_host_for_device(device_identifier);
 
     // Find the device
     let device = if let Some(identifier) = device_identifier {
-        let devices = match host.output_devices() {
+        match find_device(&host, identifier, false) {
             Ok(d) => d,
             Err(e) => {
                 crate::rate_limited_log!(
                     warn,
                     5,
-                    "[AUDIO] Failed to enumerate output devices for sample rate query: {}",
+                    "[AUDIO] Device '{}' not found for sample rate query: {}",
+                    identifier,
                     e
                 );
                 return None;
             }
-        };
-        if let Some(d) = devices
-            .into_iter()
-            .find(|d| device_matches_str(d, identifier))
-        {
-            d
-        } else {
-            crate::rate_limited_log!(
-                warn,
-                5,
-                "[AUDIO] Device '{}' not found for sample rate query",
-                identifier
-            );
-            return None;
         }
     } else if let Some(d) = find_real_output_device(&host) {
         d
@@ -589,20 +571,8 @@ pub fn get_device_properties(
     device_identifier: String,
     is_input: bool,
 ) -> Result<serde_json::Value, String> {
-    let host = cpal::default_host();
-
-    // Find the device by ID or name
-    let device = if is_input {
-        host.input_devices()
-            .map_err(|e| format!("Failed to enumerate input devices: {e}"))?
-            .find(|d| device_matches(d, &device_identifier))
-    } else {
-        host.output_devices()
-            .map_err(|e| format!("Failed to enumerate output devices: {e}"))?
-            .find(|d| device_matches(d, &device_identifier))
-    };
-
-    let device = device.ok_or_else(|| format!("Device '{device_identifier}' not found"))?;
+    let host = get_host_for_device(Some(&device_identifier));
+    let device = find_device(&host, &device_identifier, is_input)?;
 
     // Get display name from description
     let display_name = device
