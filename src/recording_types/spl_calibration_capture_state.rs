@@ -10,9 +10,9 @@ pub use roomeq_model::SplCalibration;
 /// 2. User types the dBSPL their external meter reads while the tone
 ///    plays; that becomes `reported_db_spl`. `spl_offset_db` is
 ///    derived via
-///    `reported_db_spl − 20 · log10(rms_sample_level)` so that a later
-///    capture at the same digital gain predicts its own dBSPL without
-///    needing the meter.
+///    `reported_db_spl − 20 · log10(rms_sample_level · sqrt(2))` so that
+///    it aligns with `roomeq_model::SplCalibration::dbspl_for_peak_level`
+///    (0 dBFS sine peak) while using noise-resistant RMS as the anchor.
 ///
 /// On save, this state is converted to the `SplCalibration` struct
 /// the autoeq `RecordingConfiguration` carries.
@@ -108,10 +108,11 @@ impl SplCalibrationCaptureState {
         let er = self.engine_result.as_ref()?;
         er.validate().ok()?;
         let reported = self.reported_db_spl.filter(|reading| reading.is_finite())?;
-        // Use RMS for the cal anchor because peak is noise-sensitive;
-        // the `peak_sample_level` field on SplCalibration still gets
-        // filled from the engine result for future SPL-level targeting.
-        let spl_offset_db = reported - 20.0 * er.rms_sample_level.log10();
+        // Use RMS * sqrt(2) as the noise-resistant sine-peak anchor so
+        // `spl_offset_db` matches `SplCalibration::dbspl_for_peak_level`
+        // (0 dBFS peak convention) without a +3.01 dB crest-factor bias.
+        let tone_peak = (er.rms_sample_level * std::f32::consts::SQRT_2).clamp(f32::EPSILON, 1.0);
+        let spl_offset_db = reported - 20.0 * tone_peak.log10();
         if !spl_offset_db.is_finite() {
             return None;
         }
@@ -150,9 +151,15 @@ mod tests {
         }
         state.reported_db_spl = Some(75.0);
         let anchor = state.to_spl_calibration().unwrap();
-        assert!((anchor.spl_offset_db - 87.0412).abs() < 1e-4);
-        // A later recording at twice the RMS has a 6.0206 dB higher level.
-        assert!((20.0 * 0.5_f32.log10() + anchor.spl_offset_db - 81.0206).abs() < 1e-4);
+        let expected_offset = 75.0 - 20.0 * (0.25_f32 * std::f32::consts::SQRT_2).log10();
+        assert!((anchor.spl_offset_db - expected_offset).abs() < 1e-4);
+        // Round-trip through peak-level contract: a sine with twice the
+        // amplitude (peak = 0.5 * sqrt(2)) is +6.0206 dB louder.
+        assert!(
+            (20.0 * (0.5_f32 * std::f32::consts::SQRT_2).log10() + anchor.spl_offset_db - 81.0206)
+                .abs()
+                < 1e-4
+        );
         state.status = SplCalibrationCaptureStatus::Running { started_at_ms: 0 };
         assert!(state.to_spl_calibration().is_none());
         state.next_capture_generation();
@@ -176,13 +183,13 @@ mod tests {
         });
         state.reported_db_spl = Some(68.0);
         let anchor = state.to_spl_calibration().unwrap();
-        // The stored offset is the SPL a full-scale (0 dBFS) RMS signal
-        // would produce at this mic gain: 68 − (−37) ≈ 105 dB. It is an
-        // absolute map, not a +105 dB correction to the reading.
-        assert!((anchor.spl_offset_db - 105.0).abs() < 0.1);
-        // Round-trip: the captured tone reads back as the entered 68 dB SPL.
-        let tone_spl = 20.0 * 0.0141_f32.log10() + anchor.spl_offset_db;
+        // The stored offset is the SPL a full-scale (0 dBFS peak) sine
+        // would produce at this mic gain: 68 − 20·log10(0.0141·√2) ≈ 102 dB.
+        assert!((anchor.spl_offset_db - 102.0).abs() < 0.1);
+        // Round-trip: the captured tone's peak level reads back as ~68 dB SPL.
+        let tone_spl = 20.0 * (0.0141_f32 * std::f32::consts::SQRT_2).log10() + anchor.spl_offset_db;
         assert!((tone_spl - 68.0).abs() < 1e-3);
+        assert!((20.0 * 0.02_f32.log10() + anchor.spl_offset_db - 68.0).abs() < 0.05);
     }
 
     #[test]
