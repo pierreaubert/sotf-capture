@@ -42,9 +42,15 @@ impl PresentationClock {
         failed: &AtomicBool,
     ) {
         let timestamp = info.timestamp();
-        let latency = timestamp
-            .playback
-            .checked_duration_since(timestamp.callback);
+        // Clamp transient driver timestamp inversion (playback < callback, seen
+        // on ALSA plugin PCMs and WASAPI/ASIO QPC jitter) to zero latency rather
+        // than hard-failing a valid capture at the final block.
+        let latency = Some(
+            timestamp
+                .playback
+                .checked_duration_since(timestamp.callback)
+                .unwrap_or(Duration::ZERO),
+        );
         let deadline = completion_time(self.origin.elapsed(), latency, frames, rate)
             .and_then(|time| u64::try_from(time.as_nanos()).ok());
         if let Some(deadline) = deadline {
