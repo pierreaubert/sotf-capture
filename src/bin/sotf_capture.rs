@@ -862,6 +862,17 @@ fn plan_validate(plan_path: &std::path::Path) -> Result<(), String> {
         "{}",
         sotf_capture::capture_session::timing_emitter_summary(&session)
     );
+    if session.plan().timing_reference.is_none()
+        && let Some(first) = session.plan().sources.first()
+    {
+        let lower = first.id.to_ascii_lowercase();
+        if lower.starts_with("sub") || lower.starts_with("lfe") || lower.contains("subwoofer") {
+            eprintln!(
+                "warning: timing_reference is unset and first source '{}' looks like a subwoofer/LFE channel; 2-8 kHz timing chirps may not radiate — set timing_reference to a full-range speaker",
+                first.id
+            );
+        }
+    }
     for line in sotf_capture::capture_session::localization::localization_readiness(session.plan())
     {
         println!("{line}");

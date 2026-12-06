@@ -147,7 +147,8 @@ fn analyze_source(
         high_hz = high_hz.min(phase.high_hz);
         bounds.push(
             take.clock
-                .residual_uncertainty_us
+                .marker_uncertainty_us
+                .or(take.clock.residual_uncertainty_us)
                 .filter(|bound| bound.is_finite() && *bound > 0.0)
                 .ok_or("unknown clock uncertainty")?,
         );
@@ -180,6 +181,15 @@ fn analyze_source(
         geometry.push(position.map(|coordinate| coordinate * scale));
     }
     let array = MicArray::new(geometry, f64::from(report.plan.sample_rate_hz))?;
+    // Scale DOA low_hz to physical array aperture so compact arrays do not
+    // require unrealistically long event windows for sub-wavelength delays.
+    if array.aperture() > 0.0 {
+        let aperture_low_hz =
+            math_audio_dsp::capture_array::SPEED_OF_SOUND_M_S / (2.0 * array.aperture());
+        if aperture_low_hz.is_finite() {
+            low_hz = low_hz.max(aperture_low_hz.min(high_hz * 0.5));
+        }
+    }
     let config = math_rir::SsirConfig::new(f64::from(report.plan.sample_rate_hz));
     let events = math_rir::analyze_rir(&channels[0], &config);
     let direct = events
