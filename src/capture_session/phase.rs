@@ -86,6 +86,115 @@ fn take_sti(impulse_response: &[f64], sample_rate_hz: u32) -> Option<CaptureStiR
     }
 }
 
+/// Lundeby (1995) iterative impulse-response noise-floor knee detector.
+///
+/// Finds the sample index where the decaying room reverberation intersects the
+/// stationary noise floor so Schroeder/MTF integration in [`take_sti`] is not
+/// biased downward by a long noise tail. Returns `ir.len()` when the IR is
+/// already short (`<= 0.5 s`) or essentially noiseless.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "Block indices and sample counts fit well within f64 mantissa and usize bounds."
+)]
+fn lundeby_truncation_sample(ir: &[f64], sample_rate_hz: u32) -> usize {
+    let min_samples = ((sample_rate_hz as usize) / 2).max(1);
+    if ir.len() <= min_samples || sample_rate_hz == 0 {
+        return ir.len();
+    }
+    let peak_idx = ir
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+        .map_or(0, |(idx, _)| idx);
+    let tail = &ir[peak_idx..];
+    let block_len = ((sample_rate_hz as usize) / 20).max(1); // 50 ms blocks
+    let n_blocks = tail.len() / block_len;
+    if n_blocks < 4 {
+        return ir.len();
+    }
+    let block_energy: Vec<f64> = (0..n_blocks)
+        .map(|b| {
+            let slice = &tail[b * block_len..(b + 1) * block_len];
+            slice.iter().map(|&s| s * s).sum::<f64>() / block_len as f64
+        })
+        .collect();
+    let peak_energy = block_energy[0].max(
+        block_energy
+            .iter()
+            .copied()
+            .fold(0.0_f64, f64::max),
+    );
+    if peak_energy <= 1e-24 {
+        return ir.len();
+    }
+    let tail_count = (n_blocks / 10).max(1);
+    let mut noise_energy =
+        block_energy[n_blocks - tail_count..].iter().sum::<f64>() / tail_count as f64;
+    if noise_energy <= peak_energy * 1e-10 {
+        return ir.len();
+    }
+    let peak_db = 10.0 * peak_energy.log10();
+    let block_db: Vec<f64> = block_energy
+        .iter()
+        .map(|&e| 10.0 * e.max(1e-30).log10())
+        .collect();
+    let mut cross_block = n_blocks as f64;
+    for _ in 0..5 {
+        let noise_db = 10.0 * noise_energy.max(1e-30).log10();
+        let hi_db = peak_db - 5.0;
+        let lo_db = noise_db + 10.0;
+        if hi_db <= lo_db {
+            break;
+        }
+        let mut sx = 0.0_f64;
+        let mut sy = 0.0_f64;
+        let mut sxx = 0.0_f64;
+        let mut sxy = 0.0_f64;
+        let mut count = 0_usize;
+        for (k, &lvl) in block_db.iter().enumerate() {
+            if lvl < lo_db && count >= 2 {
+                break;
+            }
+            if lvl <= hi_db && lvl >= lo_db {
+                let x = k as f64;
+                sx += x;
+                sy += lvl;
+                sxx += x * x;
+                sxy += x * lvl;
+                count += 1;
+            }
+        }
+        if count < 2 {
+            break;
+        }
+        let n = count as f64;
+        let denom = n * sxx - sx * sx;
+        if denom.abs() <= 1e-12 {
+            break;
+        }
+        let slope = (n * sxy - sx * sy) / denom;
+        let intercept = (sy - slope * sx) / n;
+        if !slope.is_finite() || slope >= -0.05 {
+            break;
+        }
+        let next_cross = ((noise_db - intercept) / slope).clamp(1.0, n_blocks as f64);
+        let noise_start = ((next_cross + (5.0 / (-slope)).ceil()) as usize)
+            .min(n_blocks.saturating_sub(tail_count));
+        let noise_slice = &block_energy[noise_start..];
+        let next_noise = noise_slice.iter().sum::<f64>() / noise_slice.len().max(1) as f64;
+        let converged = (next_cross - cross_block).abs() < 0.25;
+        cross_block = next_cross;
+        noise_energy = next_noise.max(1e-30);
+        if converged {
+            break;
+        }
+    }
+    let trunc = peak_idx.saturating_add((cross_block.ceil() as usize).saturating_mul(block_len));
+    trunc.clamp(min_samples, ir.len())
+}
+
 #[cfg(test)]
 pub(super) fn write_phase(
     samples: &[f32],
@@ -291,11 +400,12 @@ pub(super) fn write_phase_with_bounds(
     });
 
     let impulse_csv_file = format!("take-{index:03}-ir.csv");
+    let sti_len = lundeby_truncation_sample(causal_ir, plan.sample_rate_hz);
     let artifacts = CapturePhaseArtifacts {
         response_file: format!("take-{index:03}-phase.csv"),
         impulse_file: format!("take-{index:03}-ir.json"),
         impulse_csv_file: Some(impulse_csv_file.clone()),
-        sti: take_sti(causal_ir, plan.sample_rate_hz),
+        sti: take_sti(&causal_ir[..sti_len], plan.sample_rate_hz),
         coherence_file,
         timing_limit_hz: (25_000.0 / residual_us).min(high_hz),
         low_hz,
@@ -340,6 +450,42 @@ pub(super) fn write_phase_with_bounds(
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lundeby_truncation_finds_noise_knee_and_preserves_noiseless_ir() {
+        let sr = 48_000_u32;
+        let total = sr as usize * 3; // 3.0 s IR
+        // Exponential decay with RT60 = 0.6 s (60 dB drop in 0.6 s) + -40 dB noise floor.
+        // Decay meets the -40 dB floor around 0.4 s, so Lundeby should truncate well before 1.5 s.
+        let tau = 0.6 / (60.0_f64 / 20.0 * std::f64::consts::LN_10);
+        let mut state = 0x1234_5678_9ABC_DEF0_u64;
+        let mut noisy = Vec::with_capacity(total);
+        let mut clean = Vec::with_capacity(total);
+        for i in 0..total {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let unit = (state as f64 / u64::MAX as f64) * 2.0 - 1.0;
+            let t = i as f64 / f64::from(sr);
+            let decay = (-t / tau).exp() * unit;
+            clean.push(decay);
+            noisy.push(decay + 1e-2 * unit);
+        }
+        let trunc_noisy = lundeby_truncation_sample(&noisy, sr);
+        assert!(
+            trunc_noisy < sr as usize,
+            "noisy IR should truncate near the noise knee (< 1.0 s), got {trunc_noisy} samples"
+        );
+        assert!(
+            trunc_noisy >= sr as usize / 2,
+            "truncation must respect the 0.5 s minimum floor"
+        );
+        let trunc_clean = lundeby_truncation_sample(&clean, sr);
+        assert!(
+            trunc_clean > sr as usize * 2,
+            "noiseless IR should not be prematurely truncated, got {trunc_clean} samples"
+        );
+    }
 
     #[test]
     fn impulse_csv_matches_json_samples_on_exact_time_grid() {
