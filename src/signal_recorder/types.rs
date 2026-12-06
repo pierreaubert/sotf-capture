@@ -330,7 +330,6 @@ pub(super) fn play_per_channel_and_record_mono(
         return Err("invalid auxiliary signal or output route".into());
     }
 
-    let signal_samples = signal.len();
     let silence_samples =
         (f64::from(silence_duration_ms) / 1000.0 * f64::from(sample_rate)) as usize;
 
@@ -384,33 +383,64 @@ pub(super) fn play_per_channel_and_record_mono(
             .default_output_config()
             .map_or(2, |cfg| cfg.channels())
     }));
+    let default_output_rate = output_device
+        .default_output_config()
+        .map_or(sample_rate, |cfg| cfg.sample_rate());
     let output_config = choose_measurement_output_config(
         &supported_output_configs,
         u16::try_from(hardware_channels)
             .map_err(|_| "hardware output channel count exceeds u16".to_string())?,
         sample_rate,
         preferred_channels,
-    )?;
+    )
+    .or_else(|_| {
+        choose_measurement_output_config(
+            &supported_output_configs,
+            u16::try_from(hardware_channels)
+                .map_err(|_| "hardware output channel count exceeds u16".to_string())?,
+            default_output_rate,
+            preferred_channels,
+        )
+    })?;
     let playback_channels = output_config.channels as usize;
+    let output_sr = output_config.sample_rate;
+    let playback_signal = if output_sr == sample_rate {
+        signal.to_vec()
+    } else {
+        log::info!(
+            "[{log_tag}] Resampling auxiliary stimulus from {sample_rate} Hz to {output_sr} Hz"
+        );
+        super::record::resample_reference_signal(signal, sample_rate, output_sr)?
+    };
+    let playback_signal_samples = playback_signal.len();
+    let playback_silence_samples = if output_sr == sample_rate {
+        silence_samples
+    } else {
+        input_frame_offset(silence_samples, sample_rate, output_sr)
+    };
 
     // Retain one mono waveform plus a compact routing schedule. Silent
     // hardware channels are generated directly into the callback buffer.
-    let total_frames =
-        crate::limits::sequential_frames(signal_samples, silence_samples, num_channels)?;
+    let total_frames = crate::limits::sequential_frames(
+        playback_signal_samples,
+        playback_silence_samples,
+        num_channels,
+    )?;
     let playback = Arc::new(super::build::SequentialPlayback {
-        signal: signal.to_vec(),
+        signal: playback_signal,
         routes: channel_indices.to_vec(),
-        silence_frames: silence_samples,
+        silence_frames: playback_silence_samples,
         channels: playback_channels,
         total_frames,
     });
     let playback_cursor = Arc::new(AtomicUsize::new(0));
     log::info!(
-        "[{log_tag}] Prepared direct {}ch playback stream ({} target ch): {} frames ({:.2}s)",
+        "[{log_tag}] Prepared direct {}ch playback stream ({} target ch) at {} Hz: {} frames ({:.2}s)",
         playback_channels,
         hardware_channels,
+        output_sr,
         total_frames,
-        total_frames as f64 / f64::from(sample_rate)
+        total_frames as f64 / f64::from(output_sr)
     );
 
     // --- Input device + stream setup ---
@@ -475,11 +505,18 @@ pub(super) fn play_per_channel_and_record_mono(
     // Derive analysis offsets at the mic's actual sample rate so a
     // downstream mismatch (cpal negotiated a different rate than we
     // asked for) does not leak into per-channel segment slicing.
-    let analysis_silence_samples = input_frame_offset(silence_samples, sample_rate, input_sr);
-    let analysis_signal_samples = input_frame_offset(signal_samples, sample_rate, input_sr);
-    let segment_len = silence_samples + signal_samples;
-    let analysis_offsets: Vec<usize> = (0..num_channels)
-        .map(|i| input_frame_offset(silence_samples + i * segment_len, sample_rate, input_sr))
+    let analysis_silence_samples =
+        input_frame_offset(playback_silence_samples, output_sr, input_sr);
+    let analysis_signal_samples = input_frame_offset(playback_signal_samples, output_sr, input_sr);
+    let segment_len = playback_silence_samples + playback_signal_samples;
+    let mut analysis_offsets: Vec<usize> = (0..num_channels)
+        .map(|i| {
+            input_frame_offset(
+                playback_silence_samples + i * segment_len,
+                output_sr,
+                input_sr,
+            )
+        })
         .collect();
 
     let input_stream_config = cpal::StreamConfig {
@@ -496,7 +533,7 @@ pub(super) fn play_per_channel_and_record_mono(
         f64::from(silence_duration_ms) / 1000.0,
     )?;
     let expected_input_samples =
-        ((total_frames as f64 * f64::from(input_sr) / f64::from(sample_rate)).ceil() as usize)
+        ((total_frames as f64 * f64::from(input_sr) / f64::from(output_sr)).ceil() as usize)
             .checked_add(input_sr as usize * 6)
             .ok_or("input frame budget overflow")?;
     if expected_input_samples > crate::limits::MAX_CAPTURE_FRAMES {
@@ -563,6 +600,17 @@ pub(super) fn play_per_channel_and_record_mono(
         log_tag,
     )?;
 
+    let presentation = Arc::new(super::presentation::PresentationClock::new());
+    let output_stream = build_measurement_output_stream(
+        &output_device,
+        output_config,
+        playback,
+        playback_cursor.clone(),
+        Arc::clone(&stream_failed),
+        Arc::clone(&presentation),
+        log_tag,
+    )?;
+
     let check = || -> Result<(), String> {
         if cancel_requested(cancel) {
             return Err(CANCELLED_ERR.into());
@@ -578,6 +626,7 @@ pub(super) fn play_per_channel_and_record_mono(
         }
         Ok(())
     };
+    let mut output_start_frame = 0usize;
     let acquisition = (|| -> Result<(), String> {
         input_stream.play().map_err(|e| {
             actionable_capture_error(&format!("[{log_tag}] Failed to start input stream"), &e)
@@ -595,21 +644,14 @@ pub(super) fn play_per_channel_and_record_mono(
         }
         check()?;
         drain()?;
-        let presentation = Arc::new(super::presentation::PresentationClock::new());
-        let output_stream = build_measurement_output_stream(
-            &output_device,
-            output_config,
-            playback,
-            playback_cursor.clone(),
-            Arc::clone(&stream_failed),
-            Arc::clone(&presentation),
-            log_tag,
-        )?;
-        check()?;
+        // Anchor analysis offsets to the exact input frame captured when
+        // playback begins so input pre-roll does not shift probe, bass-anchor,
+        // or SPL-calibration windows early by 250+ ms.
+        output_start_frame = capture_count.load(AtomicOrdering::Acquire);
         output_stream.play().map_err(|e| {
             actionable_capture_error(&format!("[{log_tag}] Failed to start output stream"), &e)
         })?;
-        let expected_duration = total_frames as f64 / f64::from(sample_rate);
+        let expected_duration = total_frames as f64 / f64::from(output_sr);
         let deadline = std::time::Instant::now() + Duration::from_secs_f64(expected_duration + 3.0);
         let mut last_input_count = capture_count.load(AtomicOrdering::Relaxed);
         let mut last_input = std::time::Instant::now();
@@ -673,8 +715,11 @@ pub(super) fn play_per_channel_and_record_mono(
             }],
         })
     })?;
+    for offset in &mut analysis_offsets {
+        *offset = offset.saturating_add(output_start_frame);
+    }
     log::info!(
-        "[{log_tag}] Recorded {} samples ({:.2}s) at {} Hz",
+        "[{log_tag}] Recorded {} samples ({:.2}s) at {} Hz (playback anchored at input frame {output_start_frame})",
         recorded.len(),
         recorded.len() as f64 / f64::from(input_sr),
         input_sr

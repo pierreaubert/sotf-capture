@@ -374,14 +374,17 @@ pub fn run_spl_calibration(
     }
     crate::limits::auxiliary_frames(sample_rate, 1, f64::from(duration_s), 0.2)?;
 
-    // Generate a Hann-windowed tone so the start/end don't click.
+    // Apply short 20 ms fade-in/out tapers so the start/end don't click.
     // The 200 ms skirt on each end is ignored during analysis, so the
-    // Hann just avoids hardware popping during attack/release; it
-    // doesn't affect the measured level in the stable window.
-    let tone = gen_tone(reference_freq_hz, amp, sample_rate, duration_s);
+    // fades avoid hardware popping during attack/release without affecting
+    // the measured level in the stable window.
+    let mut tone = gen_tone(reference_freq_hz, amp, sample_rate, duration_s);
     if tone.is_empty() {
         return Err("gen_tone returned empty".to_string());
     }
+    let fade_samples = ((f64::from(sample_rate) * 0.02).round() as usize).min(tone.len() / 4);
+    math_audio_dsp::signals::apply_fade_in(&mut tone, fade_samples);
+    math_audio_dsp::signals::apply_fade_out(&mut tone, fade_samples);
 
     log::info!(
         "[run_spl_calibration] Generated {:.0} Hz tone @ amp={:.3}, {:.1}s ({} samples)",
