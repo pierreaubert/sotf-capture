@@ -194,6 +194,12 @@ the independent selectors. Omitted selectors retain the existing system-default
 behavior; JSON summaries record requested selectors separately from device
 negotiation evidence.
 
+The device listing reports channel counts and sample formats exposed by the
+backend. For a physical interface, `default_config` prefers its widest
+supported stream near the device's default rate. For software PCMs that
+advertise arbitrary widths, it uses the backend's reported default. The
+capture result records the configuration actually used for the take.
+
 Assign each input's calibration explicitly with repeatable
 `--mic-calibration CH=PATH`; duplicate, empty or unused assignments are refused.
 Reusable calibration files are available under `data_tests/microphones`
@@ -316,10 +322,15 @@ when headphones or a USB interface connect: iOS owns route
 selection, so pass `None` (default device) instead of a saved desktop
 device ID, which never resolves on iOS.
 
-iOS model vs. desktop: one route at a time (built-in, headset, or one
-USB interface via Camera Adapter); the rate is 44.1 or 48 kHz per
-route — `ios::negotiate_sample_rate` keeps the sweep grid on a native
-rate instead of drifting through hidden OS resampling. Built-in input
+iOS exposes one active route at a time. `ios::negotiate_sample_rate`
+chooses a built-in route preference before activation. After activation
+and after route changes, call `ios::active_measurement_sample_rate()`
+to read the current input and output formats. Generate the measurement
+plan and sweep at the returned rate, including for a 96 kHz USB route.
+The multidevice acquisition path checks the rate again before capture.
+[Apple's session preference guidance](https://developer.apple.com/library/archive/qa/qa1631/_index.html)
+
+Built-in input
 is mono (`ios::check_builtin_input_channels`); stereo and wider needs
 a USB interface. Bluetooth HFP routes run at voice rates: monitoring
 only, never measure through them. For a cargo-built app (e.g. the

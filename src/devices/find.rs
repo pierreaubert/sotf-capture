@@ -38,7 +38,9 @@ pub(super) fn find_real_output_device(host: &cpal::Host) -> Option<Device> {
     Some(default)
 }
 
-/// Find a measurement device by exact ID or unique complete name.
+/// Find a device by exact ID or unique complete name.
+///
+/// On Windows, a unique exact shortened label from an older listing also resolves.
 ///
 /// # Errors
 /// Returns an error if enumeration fails, the name is ambiguous, or no exact match exists.
@@ -47,7 +49,8 @@ pub fn find_device(
     identifier: &str,
     is_input: bool,
 ) -> Result<cpal::Device, String> {
-    if super::is_asio_device(identifier) {
+    let is_asio = super::is_asio_device(identifier);
+    if is_asio {
         #[cfg(all(target_os = "windows", feature = "asio"))]
         if host.id() != cpal::HostId::Asio {
             return Err("requested ASIO host is unavailable".into());
@@ -80,7 +83,23 @@ pub fn find_device(
         })
         .collect();
 
-    if let Some(idx) = match_device_priority(&device_info, identifier) {
+    let matched = match_device_priority(&device_info, identifier);
+    #[cfg(target_os = "windows")]
+    let matched = matched.or_else(|| {
+        if is_asio {
+            return None;
+        }
+        // Never reinterpret an ambiguous exact ID or full name as an old label.
+        if device_info
+            .iter()
+            .any(|(id, name)| id == identifier || name.eq_ignore_ascii_case(identifier))
+        {
+            return None;
+        }
+        let names: Vec<&str> = device_info.iter().map(|(_, name)| name.as_str()).collect();
+        super::resolve_windows_legacy_device_name(&names, identifier)
+    });
+    if let Some(idx) = matched {
         Ok(devices[idx].clone())
     } else {
         Err(format!(

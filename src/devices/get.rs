@@ -5,8 +5,6 @@ use super::find::find_real_output_device;
 use super::is::is_asio_device;
 use super::misc::format_to_string;
 use super::strip::strip_asio_prefix;
-#[cfg(target_os = "windows")]
-use super::strip::strip_duplicate_prefixes_windows;
 use super::types::AudioConfig;
 use super::types::AudioDevice;
 use super::types::AudioState;
@@ -107,14 +105,97 @@ fn get_device_info<D: DeviceTrait>(device: &D) -> Option<(String, Option<String>
     Some((name, device_id, display_info))
 }
 
+/// Each CPAL range has one channel count and sample format, and a range of rates.
+pub(super) fn stream_configurations(
+    ranges: &[cpal::SupportedStreamConfigRange],
+    default: Option<cpal::SupportedStreamConfig>,
+) -> (Vec<AudioConfig>, Option<AudioConfig>, Vec<u32>) {
+    let mut supported = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut rates = std::collections::BTreeSet::new();
+    let mut add = |channels, sample_rate, format| {
+        if channels > 0
+            && is_plausible_sample_rate(sample_rate)
+            && seen.insert((channels, sample_rate, format))
+        {
+            rates.insert(sample_rate);
+            supported.push(AudioConfig {
+                channels,
+                sample_rate,
+                buffer_size: None,
+                sample_format: format_to_string(format),
+            });
+        }
+    };
+    let preferred_rate = default
+        .as_ref()
+        .map_or(48_000, cpal::SupportedStreamConfig::sample_rate);
+    let preferred_format = default
+        .as_ref()
+        .map(|config| format_to_string(config.sample_format()));
+    for range in ranges {
+        for rate in [
+            range.min_sample_rate(),
+            range.max_sample_rate(),
+            44_100,
+            48_000,
+            88_200,
+            96_000,
+            176_400,
+            192_000,
+            preferred_rate,
+        ] {
+            if (range.min_sample_rate()..=range.max_sample_rate()).contains(&rate) {
+                add(range.channels(), rate, range.sample_format());
+            }
+        }
+    }
+    if let Some(config) = &default {
+        add(
+            config.channels(),
+            config.sample_rate(),
+            config.sample_format(),
+        );
+    }
+
+    let software_pcm = has_software_pcm_signature(
+        &ranges
+            .iter()
+            .map(cpal::SupportedStreamConfigRange::channels)
+            .collect::<Vec<_>>(),
+        ranges
+            .iter()
+            .map(cpal::SupportedStreamConfigRange::max_sample_rate)
+            .max()
+            .unwrap_or(0),
+    );
+    // Measurement routing uses the widest real interface at the preferred rate.
+    // Software PCMs advertise arbitrary widths, so use only their device default.
+    let selected = if software_pcm {
+        default.as_ref().and_then(|config| {
+            supported.iter().find(|candidate| {
+                candidate.channels == config.channels()
+                    && candidate.sample_rate == config.sample_rate()
+                    && Some(&candidate.sample_format) == preferred_format.as_ref()
+            })
+        })
+    } else {
+        supported.iter().min_by_key(|config| {
+            (
+                std::cmp::Reverse(config.channels),
+                config.sample_rate.abs_diff(preferred_rate),
+                Some(&config.sample_format) != preferred_format.as_ref(),
+            )
+        })
+    }
+    .cloned();
+    (supported, selected, rates.into_iter().collect())
+}
+
 /// Get information about all available audio devices
 ///
 /// # Errors
 /// Returns an error if input or output devices cannot be enumerated.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Device enumeration and negotiation keep platform-specific fallbacks in one ordered routine."
-)]
 pub fn get_audio_devices() -> Result<HashMap<String, Vec<AudioDevice>>, String> {
     #[cfg(target_os = "linux")]
     super::alsa_error_handler::install_alsa_error_handler();
@@ -144,144 +225,10 @@ pub fn get_audio_devices() -> Result<HashMap<String, Vec<AudioDevice>>, String> 
                     // device below (config synthesis + default pick).
                     let ranges: Vec<cpal::SupportedStreamConfigRange> = device
                         .supported_input_configs()
-                        .map(|configs| configs.collect())
-                        .unwrap_or_default();
+                        .map_or_else(|_| Vec::new(), Iterator::collect);
 
-                    // Get supported configurations
-                    let mut supported_configs = Vec::new();
-                    {
-                        for config_range in &ranges {
-                            // Add min and max sample rate configs
-                            for sample_rate in [
-                                config_range.min_sample_rate(),
-                                config_range.max_sample_rate(),
-                            ]
-                            .into_iter()
-                            .filter(|rate| is_plausible_sample_rate(*rate))
-                            {
-                                // Only include valid channel configurations (1 or 2 for input devices)
-                                let max_channels = config_range.channels();
-                                let channel_configs: Vec<u16> = if max_channels == 1 {
-                                    vec![1]
-                                } else if max_channels >= 2 {
-                                    vec![1, 2] // Most inputs are mono or stereo
-                                } else {
-                                    vec![max_channels] // Fallback to device max
-                                };
-
-                                for &channels in &channel_configs {
-                                    supported_configs.push(AudioConfig {
-                                        sample_rate,
-                                        channels,
-                                        buffer_size: None,
-                                        sample_format: format_to_string(
-                                            config_range.sample_format(),
-                                        ),
-                                    });
-                                }
-                            }
-                        }
-                    }
-
-                    // Get configuration with most channels (instead of default)
-                    // Use current/default sample rate, not max
-                    let (default_config, available_sample_rates) = if !ranges.is_empty() {
-                        let configs = &ranges;
-
-                        // Find config with most channels
-                        let max_channel_config =
-                            configs.iter().max_by_key(|config| config.channels());
-
-                        // Software PCMs (PipeWire/Pulse/plug) enumerate
-                        // fictional widths: every channel count from 1
-                        // and/or rates up to u32::MAX. For those, the
-                        // enumerated maximum is meaningless — the
-                        // device default config is the real width.
-                        let width_is_fictional = has_software_pcm_signature(
-                            &configs.iter().map(|c| c.channels()).collect::<Vec<_>>(),
-                            configs
-                                .iter()
-                                .map(|c| c.max_sample_rate())
-                                .max()
-                                .unwrap_or(0),
-                        );
-
-                        // Get current sample rate from device default
-                        let current_sample_rate = device
-                            .default_input_config()
-                            .map_or(48000, |cfg| cfg.sample_rate()); // Fallback to 48kHz
-
-                        let default_cfg = if width_is_fictional {
-                            device.default_input_config().ok().map(|cfg| AudioConfig {
-                                sample_rate: cfg.sample_rate(),
-                                channels: cfg.channels(),
-                                buffer_size: None,
-                                sample_format: format_to_string(cfg.sample_format()),
-                            })
-                        } else {
-                            None
-                        }
-                        .or_else(|| {
-                            max_channel_config.map(|config| {
-                                // Use current sample rate, clamped to supported range
-                                let sample_rate = current_sample_rate
-                                    .max(config.min_sample_rate())
-                                    .min(config.max_sample_rate());
-
-                                AudioConfig {
-                                    sample_rate,
-                                    channels: config.channels(),
-                                    buffer_size: None,
-                                    sample_format: format_to_string(config.sample_format()),
-                                }
-                            })
-                        });
-
-                        // Collect all available sample rates across all configs
-                        let mut sample_rates = std::collections::HashSet::new();
-                        for config in configs.iter() {
-                            for rate in [config.min_sample_rate(), config.max_sample_rate()]
-                                .into_iter()
-                                .filter(|rate| is_plausible_sample_rate(*rate))
-                            {
-                                sample_rates.insert(rate);
-                            }
-                            // Add common rates if in range
-                            for &rate in &[44100, 48000, 88200, 96000, 176_400, 192_000] {
-                                if rate >= config.min_sample_rate()
-                                    && rate <= config.max_sample_rate()
-                                {
-                                    sample_rates.insert(rate);
-                                }
-                            }
-                        }
-                        let mut rates: Vec<u32> = sample_rates.into_iter().collect();
-                        rates.sort_unstable();
-
-                        (default_cfg, rates)
-                    } else {
-                        (None, Vec::new())
-                    };
-
-                    // Report what we detected
-                    if let Some(ref cfg) = default_config {
-                        let rate_range = match (
-                            available_sample_rates.first(),
-                            available_sample_rates.last(),
-                        ) {
-                            (Some(rate), Some(_)) if available_sample_rates.len() == 1 => {
-                                format!("{rate} Hz")
-                            }
-                            (Some(first), Some(last)) => format!("{first}-{last} Hz"),
-                            _ => "unknown".to_string(),
-                        };
-                        format!(
-                            "{} ch, {} (current: {} Hz)",
-                            cfg.channels, rate_range, cfg.sample_rate
-                        )
-                    } else {
-                        "unknown".to_string()
-                    };
+                    let (supported_configs, default_config, available_sample_rates) =
+                        stream_configurations(&ranges, device.default_input_config().ok());
 
                     input_devices.push(AudioDevice {
                         device_id,
@@ -323,166 +270,10 @@ pub fn get_audio_devices() -> Result<HashMap<String, Vec<AudioDevice>>, String> 
                     // Collect the supported ranges once (see input path).
                     let ranges: Vec<cpal::SupportedStreamConfigRange> = device
                         .supported_output_configs()
-                        .map(|configs| configs.collect())
-                        .unwrap_or_default();
+                        .map_or_else(|_| Vec::new(), Iterator::collect);
 
-                    // Get supported configurations
-                    let mut supported_configs = Vec::new();
-                    {
-                        for config_range in &ranges {
-                            // Add common sample rates
-                            for sample_rate in [
-                                44100,
-                                48000,
-                                88200,
-                                96000,
-                                176_400,
-                                192_000,
-                                config_range.min_sample_rate(),
-                                config_range.max_sample_rate(),
-                            ] {
-                                if sample_rate < config_range.min_sample_rate()
-                                    || sample_rate > config_range.max_sample_rate()
-                                {
-                                    continue;
-                                }
-                                // Common channel configurations
-                                for &channels in &[1, 2, config_range.channels()] {
-                                    if channels > config_range.channels() {
-                                        continue;
-                                    }
-
-                                    // Avoid duplicates
-                                    let config = AudioConfig {
-                                        sample_rate,
-                                        channels,
-                                        buffer_size: None,
-                                        sample_format: format_to_string(
-                                            config_range.sample_format(),
-                                        ),
-                                    };
-
-                                    if !supported_configs.iter().any(|c: &AudioConfig| {
-                                        c.sample_rate == config.sample_rate
-                                            && c.channels == config.channels
-                                            && c.sample_format == config.sample_format
-                                    }) {
-                                        supported_configs.push(config);
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Get configuration with most channels (instead of default)
-                    // Use current/default sample rate, not max
-                    let (default_config, available_sample_rates) = if !ranges.is_empty() {
-                        let configs = &ranges;
-
-                        for (idx, cfg) in configs.iter().enumerate() {
-                            log::debug!(
-                                "[AUDIO] Output device '{}' config range [{}]: channels={}, sample_rate={}..{}, format={:?}",
-                                name,
-                                idx,
-                                cfg.channels(),
-                                cfg.min_sample_rate(),
-                                cfg.max_sample_rate(),
-                                cfg.sample_format(),
-                            );
-                        }
-
-                        // Find config with most channels
-                        let max_channel_config =
-                            configs.iter().max_by_key(|config| config.channels());
-
-                        // Software PCMs (PipeWire/Pulse/plug) enumerate
-                        // fictional widths (see input path): trust the
-                        // device default config, not the enumerated max.
-                        let width_is_fictional = has_software_pcm_signature(
-                            &configs.iter().map(|c| c.channels()).collect::<Vec<_>>(),
-                            configs
-                                .iter()
-                                .map(|c| c.max_sample_rate())
-                                .max()
-                                .unwrap_or(0),
-                        );
-
-                        // Get current sample rate from device default
-                        let current_sample_rate = device
-                            .default_output_config()
-                            .map_or(48000, |cfg| cfg.sample_rate()); // Fallback to 48kHz
-
-                        let default_cfg = if width_is_fictional {
-                            device.default_output_config().ok().map(|cfg| AudioConfig {
-                                sample_rate: cfg.sample_rate(),
-                                channels: cfg.channels(),
-                                buffer_size: None,
-                                sample_format: format_to_string(cfg.sample_format()),
-                            })
-                        } else {
-                            None
-                        }
-                        .or_else(|| {
-                            max_channel_config.map(|config| {
-                                // Use current sample rate, clamped to supported range
-                                let sample_rate = current_sample_rate
-                                    .max(config.min_sample_rate())
-                                    .min(config.max_sample_rate());
-
-                                AudioConfig {
-                                    sample_rate,
-                                    channels: config.channels(),
-                                    buffer_size: None,
-                                    sample_format: format_to_string(config.sample_format()),
-                                }
-                            })
-                        });
-
-                        // Collect all available sample rates across all configs
-                        let mut sample_rates = std::collections::HashSet::new();
-                        for config in configs.iter() {
-                            for rate in [config.min_sample_rate(), config.max_sample_rate()]
-                                .into_iter()
-                                .filter(|rate| is_plausible_sample_rate(*rate))
-                            {
-                                sample_rates.insert(rate);
-                            }
-                            // Add common rates if in range
-                            for &rate in &[44100, 48000, 88200, 96000, 176_400, 192_000] {
-                                if rate >= config.min_sample_rate()
-                                    && rate <= config.max_sample_rate()
-                                {
-                                    sample_rates.insert(rate);
-                                }
-                            }
-                        }
-                        let mut rates: Vec<u32> = sample_rates.into_iter().collect();
-                        rates.sort_unstable();
-
-                        (default_cfg, rates)
-                    } else {
-                        (None, Vec::new())
-                    };
-
-                    // Report what we detected - don't make assumptions
-                    if let Some(ref cfg) = default_config {
-                        let rate_range = match (
-                            available_sample_rates.first(),
-                            available_sample_rates.last(),
-                        ) {
-                            (Some(rate), Some(_)) if available_sample_rates.len() == 1 => {
-                                format!("{rate} Hz")
-                            }
-                            (Some(first), Some(last)) => format!("{first}-{last} Hz"),
-                            _ => "unknown".to_string(),
-                        };
-                        format!(
-                            "{} ch, {} (current: {} Hz)",
-                            cfg.channels, rate_range, cfg.sample_rate
-                        )
-                    } else {
-                        "unknown".to_string()
-                    };
+                    let (supported_configs, default_config, available_sample_rates) =
+                        stream_configurations(&ranges, device.default_output_config().ok());
 
                     output_devices.push(AudioDevice {
                         device_id,
@@ -510,14 +301,6 @@ pub fn get_audio_devices() -> Result<HashMap<String, Vec<AudioDevice>>, String> 
     let input_devices = deduplicate_linux_devices(input_devices)?;
     #[cfg(target_os = "linux")]
     let output_devices = deduplicate_linux_devices(output_devices)?;
-
-    // On Windows, WASAPI reports names like "Speakers (RME Fireface UCX)".
-    // When multiple devices share the same prefix, strip it so only the
-    // distinguishing part remains.
-    #[cfg(target_os = "windows")]
-    let input_devices = strip_duplicate_prefixes_windows(input_devices);
-    #[cfg(target_os = "windows")]
-    let output_devices = strip_duplicate_prefixes_windows(output_devices);
 
     devices_map.insert("input".to_string(), input_devices);
     devices_map.insert("output".to_string(), output_devices);
@@ -601,8 +384,6 @@ pub fn list_output_devices() -> Result<Vec<AudioDevice>, String> {
 
     #[cfg(target_os = "linux")]
     let output_devices = deduplicate_linux_devices(output_devices)?;
-    #[cfg(target_os = "windows")]
-    let output_devices = strip_duplicate_prefixes_windows(output_devices);
 
     Ok(output_devices)
 }
@@ -659,8 +440,6 @@ pub fn list_input_devices() -> Result<Vec<AudioDevice>, String> {
 
     #[cfg(target_os = "linux")]
     let input_devices = deduplicate_linux_devices(input_devices)?;
-    #[cfg(target_os = "windows")]
-    let input_devices = strip_duplicate_prefixes_windows(input_devices);
 
     Ok(input_devices)
 }

@@ -3,25 +3,19 @@
 //! iOS exposes a single audio route (built-in mic/speaker, headset, or one
 //! USB interface) instead of the desktop device list, and the OS owns route
 //! selection through `AVAudioSession`. This module encodes that model: the
-//! sample rates iOS actually runs, the channel limits of the built-in path,
+//! common session preferences, the channel limits of the built-in path,
 //! and the app-side session setup capture depends on. The Swift bootstrap
 //! (session category, microphone permission, `Info.plist` key) is in
 //! README.md §iOS; call it before opening any cpal stream.
 //!
-//! All items are pure and platform-independent so hosts can unit-test the
-//! negotiation logic; they describe OS behavior, not the current route.
+//! After session activation, read the route again before planning a measurement.
 
 // Rust guideline compliant 2026-02-21
 
-/// Sample rates the iOS audio route runs without OS resampling.
-///
-/// iOS hardware natively runs at 44.1 kHz or 48 kHz depending on the route;
-/// requesting anything else makes the OS resample behind cpal, which
-/// corrupts sweep timing. Prefer the active route rate (see `docs/ios.md`);
-/// use [`DEFAULT_SAMPLE_RATE_HZ`] when the route rate is unknown.
+/// Common preferences for the built-in route. USB devices can run at other rates.
 pub const IOS_SAMPLE_RATES_HZ: &[u32] = &[44_100, 48_000];
 
-/// Fallback rate when the active route rate is unknown.
+/// Default preference to request before activating the audio session.
 ///
 /// 48 kHz matches the measurement sweep grid used across SOTF tooling and
 /// is the rate most iOS routes (including USB interfaces) prefer.
@@ -34,18 +28,52 @@ pub const DEFAULT_SAMPLE_RATE_HZ: u32 = 48_000;
 /// speaker/headset output path is stereo.
 pub const BUILTIN_INPUT_CHANNELS: u16 = 1;
 
-/// Negotiate the capture rate against what iOS routes support.
+/// Choose a built-in route preference before session activation.
 ///
-/// Returns `requested` when it is a natively supported route rate;
-/// otherwise returns [`DEFAULT_SAMPLE_RATE_HZ`] so the sweep grid stays
-/// exact instead of drifting through hidden OS resampling. A `None`
-/// request (route default) also resolves to the default rate.
+/// The OS can select a different rate. Use the active input and output
+/// formats for a take, including when the preference was accepted.
 #[must_use]
 pub fn negotiate_sample_rate(requested: Option<u32>) -> u32 {
     match requested {
         Some(rate) if IOS_SAMPLE_RATES_HZ.contains(&rate) => rate,
         _ => DEFAULT_SAMPLE_RATE_HZ,
     }
+}
+
+/// Read the active duplex measurement rate after the app activates its audio session.
+///
+/// # Errors
+///
+/// Returns an error if either endpoint is unavailable or the rates disagree.
+#[cfg(all(target_os = "ios", feature = "capture-io"))]
+pub fn active_measurement_sample_rate() -> Result<u32, String> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+
+    let host = cpal::default_host();
+    let input = host
+        .default_input_device()
+        .ok_or("no active iOS input")?
+        .default_input_config()
+        .map_err(|err| format!("active iOS input format: {err}"))?;
+    let output = host
+        .default_output_device()
+        .ok_or("no active iOS output")?
+        .default_output_config()
+        .map_err(|err| format!("active iOS output format: {err}"))?;
+    if input.channels() == 0 || output.channels() == 0 {
+        return Err("the active iOS route has no duplex channels".into());
+    }
+    duplex_rate(input.sample_rate(), output.sample_rate())
+}
+
+#[cfg(any(all(target_os = "ios", feature = "capture-io"), test))]
+fn duplex_rate(input: u32, output: u32) -> Result<u32, String> {
+    if input == 0 || input != output {
+        return Err(format!(
+            "iOS measurement needs a common active rate, input {input} Hz, output {output} Hz"
+        ));
+    }
+    Ok(input)
 }
 
 /// Validate an input channel count for the built-in/headset route.
@@ -80,9 +108,16 @@ mod tests {
     use super::{check_builtin_input_channels, negotiate_sample_rate};
 
     #[test]
-    fn keeps_natively_supported_rates() {
+    fn keeps_common_builtin_rate_preferences() {
         assert_eq!(negotiate_sample_rate(Some(44_100)), 44_100);
         assert_eq!(negotiate_sample_rate(Some(48_000)), 48_000);
+    }
+
+    #[test]
+    fn measurement_uses_the_active_usb_clock_and_rejects_unknown_or_split_clocks() {
+        assert_eq!(super::duplex_rate(96_000, 96_000), Ok(96_000));
+        assert!(super::duplex_rate(44_100, 48_000).is_err());
+        assert!(super::duplex_rate(0, 0).is_err());
     }
 
     #[test]

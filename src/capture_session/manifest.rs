@@ -382,6 +382,10 @@ fn measured_impulse_responses(
                 path: PathBuf::from(csv),
                 sample_rate_hz: Some(f64::from(report.plan.sample_rate_hz)),
                 timing_reference_id: take.clock.reference_id.clone(),
+                session_id: None,
+                seat_id: None,
+                repeat_id: None,
+                report_primary: false,
             },
         );
     }

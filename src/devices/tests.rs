@@ -10,8 +10,53 @@ use super::misc::match_device_priority;
 use super::misc::probe_channel_order;
 use super::misc::summarize_available_device_names;
 use super::strip::strip_asio_prefix;
+#[cfg(target_os = "linux")]
 use super::types::AudioDevice;
-use std::collections::HashMap;
+
+#[test]
+fn multichannel_interface_advertises_its_real_stream_width_and_format() {
+    use cpal::{SampleFormat, SupportedBufferSize, SupportedStreamConfigRange};
+    let range = SupportedStreamConfigRange::new(
+        8,
+        44_100,
+        96_000,
+        SupportedBufferSize::Unknown,
+        SampleFormat::I24,
+    );
+    let (supported, selected, rates) = super::get::stream_configurations(&[range], None);
+    assert_eq!(rates, [44_100, 48_000, 88_200, 96_000]);
+    assert!(
+        supported
+            .iter()
+            .all(|config| config.channels == 8 && config.sample_format == "i24")
+    );
+    let selected = selected.unwrap();
+    assert_eq!((selected.channels, selected.sample_rate), (8, 48_000));
+}
+
+#[test]
+fn virtual_device_requires_a_reported_default_before_selecting_its_width() {
+    use cpal::{SampleFormat, SupportedBufferSize, SupportedStreamConfigRange};
+    let range = SupportedStreamConfigRange::new(
+        64,
+        1,
+        u32::MAX,
+        SupportedBufferSize::Unknown,
+        SampleFormat::F32,
+    );
+    let (_, selected, rates) =
+        super::get::stream_configurations(std::slice::from_ref(&range), None);
+    assert!(selected.is_none());
+    assert!(!rates.contains(&u32::MAX));
+    let actual = cpal::SupportedStreamConfig::new(
+        2,
+        48_000,
+        SupportedBufferSize::Unknown,
+        SampleFormat::F32,
+    );
+    let (_, selected, _) = super::get::stream_configurations(&[range], Some(actual));
+    assert_eq!(selected.unwrap().channels, 2);
+}
 
 #[test]
 fn test_match_device_priority() {
@@ -89,6 +134,7 @@ fn test_filter_sample_rates_by_bounds_skips_unadvertised_rates() {
     );
 }
 
+#[cfg(target_os = "linux")]
 fn make_device(name: &str) -> AudioDevice {
     AudioDevice {
         device_id: None,
@@ -103,163 +149,50 @@ fn make_device(name: &str) -> AudioDevice {
 }
 
 #[test]
-fn test_strip_duplicate_prefixes_windows() {
-    // Import the function for testing (it's cfg(windows) only, so we test the logic directly)
-    fn extract_prefix(name: &str) -> Option<&str> {
-        let paren_pos = name.find('(')?;
-        let prefix = name[..paren_pos].trim();
-        if prefix.is_empty() {
-            return None;
-        }
-        Some(prefix)
-    }
-
-    fn extract_paren_content(name: &str) -> Option<&str> {
-        let start = name.find('(')? + 1;
-        let end = name.rfind(')')?;
-        if start >= end {
-            return None;
-        }
-        Some(name[start..end].trim())
-    }
-
-    // Test prefix extraction
-    assert_eq!(extract_prefix("Speakers (RME Fireface)"), Some("Speakers"));
-    assert_eq!(extract_prefix("SPEAKERS (RME Fireface)"), Some("SPEAKERS"));
-    assert_eq!(extract_prefix("RME Fireface"), None);
-    assert_eq!(extract_prefix("(RME Fireface)"), None);
-
-    // Test paren content extraction
+fn windows_complete_endpoint_names_and_ids_match_engine_selection() {
+    let devices = vec![
+        (
+            "speaker-id".to_owned(),
+            "Speakers (3- High Definition Audio Device)".to_owned(),
+        ),
+        (
+            "cable-id".to_owned(),
+            "Speakers (VB-Audio Virtual Cable)".to_owned(),
+        ),
+    ];
     assert_eq!(
-        extract_paren_content("Speakers (RME Fireface UCX)"),
-        Some("RME Fireface UCX")
+        match_device_priority(&devices, "Speakers (3- High Definition Audio Device)"),
+        Some(0)
+    );
+    assert_eq!(match_device_priority(&devices, "speaker-id"), Some(0));
+    assert_eq!(
+        match_device_priority(&devices, "3- High Definition Audio Device"),
+        None
+    );
+    let names: Vec<_> = devices.iter().map(|(_, name)| name.as_str()).collect();
+    assert_eq!(
+        super::resolve_windows_legacy_device_name(&names, "3- High Definition Audio Device"),
+        Some(0)
     );
     assert_eq!(
-        extract_paren_content("SPEAKERS (Realtek High Definition Audio)"),
-        Some("Realtek High Definition Audio")
+        super::resolve_windows_legacy_device_name(&names, "High Definition"),
+        None
     );
-    assert_eq!(extract_paren_content("No Parens"), None);
-    assert_eq!(extract_paren_content("()"), None);
-
-    // Test the full stripping logic inline
-    let devices = vec![
-        make_device("Speakers (RME Fireface UCX)"),
-        make_device("Speakers (Realtek High Definition Audio)"),
-        make_device("Microphone (RME Fireface UCX)"),
-    ];
-
-    // Count prefixes
-    let mut prefix_counts: HashMap<String, usize> = HashMap::new();
-    for device in &devices {
-        if let Some(prefix) = extract_prefix(&device.name) {
-            *prefix_counts.entry(prefix.to_uppercase()).or_insert(0) += 1;
-        }
-    }
-
-    // "SPEAKERS" appears 2x, "MICROPHONE" appears 1x
-    assert_eq!(prefix_counts.get("SPEAKERS"), Some(&2));
-    assert_eq!(prefix_counts.get("MICROPHONE"), Some(&1));
-
-    // Apply stripping
-    let result: Vec<String> = devices
-        .into_iter()
-        .map(|mut device| {
-            if let Some(prefix) = extract_prefix(&device.name) {
-                let count = prefix_counts
-                    .get(&prefix.to_uppercase())
-                    .copied()
-                    .unwrap_or(0);
-                if count > 1
-                    && let Some(content) = extract_paren_content(&device.name)
-                {
-                    device.name = content.to_string();
-                }
-            }
-            device.name
-        })
-        .collect();
-
-    assert_eq!(result[0], "RME Fireface UCX");
-    assert_eq!(result[1], "Realtek High Definition Audio");
-    assert_eq!(result[2], "Microphone (RME Fireface UCX)"); // Kept — only 1 "Microphone"
-}
-
-#[test]
-fn test_strip_duplicate_prefixes_case_insensitive() {
-    fn extract_prefix(name: &str) -> Option<&str> {
-        let paren_pos = name.find('(')?;
-        let prefix = name[..paren_pos].trim();
-        if prefix.is_empty() {
-            return None;
-        }
-        Some(prefix)
-    }
-
-    // "Speakers" and "SPEAKERS" should be treated as the same prefix
-    let devices = vec![
-        make_device("Speakers (Device A)"),
-        make_device("SPEAKERS (Device B)"),
-    ];
-
-    let mut prefix_counts: HashMap<String, usize> = HashMap::new();
-    for device in &devices {
-        if let Some(prefix) = extract_prefix(&device.name) {
-            *prefix_counts.entry(prefix.to_uppercase()).or_insert(0) += 1;
-        }
-    }
-
-    assert_eq!(prefix_counts.get("SPEAKERS"), Some(&2));
-}
-
-#[test]
-fn test_strip_duplicate_prefixes_single_device_unchanged() {
-    fn extract_prefix(name: &str) -> Option<&str> {
-        let paren_pos = name.find('(')?;
-        let prefix = name[..paren_pos].trim();
-        if prefix.is_empty() {
-            return None;
-        }
-        Some(prefix)
-    }
-
-    fn extract_paren_content(name: &str) -> Option<&str> {
-        let start = name.find('(')? + 1;
-        let end = name.rfind(')')?;
-        if start >= end {
-            return None;
-        }
-        Some(name[start..end].trim())
-    }
-
-    // Single device with prefix — name should stay unchanged
-    let devices = vec![make_device("Speakers (RME Fireface UCX)")];
-
-    let mut prefix_counts: HashMap<String, usize> = HashMap::new();
-    for device in &devices {
-        if let Some(prefix) = extract_prefix(&device.name) {
-            *prefix_counts.entry(prefix.to_uppercase()).or_insert(0) += 1;
-        }
-    }
-
-    let result: Vec<String> = devices
-        .into_iter()
-        .map(|mut device| {
-            if let Some(prefix) = extract_prefix(&device.name) {
-                let count = prefix_counts
-                    .get(&prefix.to_uppercase())
-                    .copied()
-                    .unwrap_or(0);
-                if count > 1
-                    && let Some(content) = extract_paren_content(&device.name)
-                {
-                    device.name = content.to_string();
-                }
-            }
-            device.name
-        })
-        .collect();
-
-    assert_eq!(result[0], "Speakers (RME Fireface UCX)");
+    assert_eq!(
+        super::resolve_windows_legacy_device_name(&["Speakers (USB)", "Speakers (USB)"], "USB"),
+        None
+    );
+    assert_eq!(
+        super::resolve_windows_legacy_device_name(&["Speakers (USB)", "Headphones (Other)"], "USB"),
+        None
+    );
+    assert_eq!(
+        super::resolve_windows_legacy_device_name(
+            &["Speakers (USB)", "Speakers (Other)", "USB"],
+            "USB"
+        ),
+        None
+    );
 }
 
 #[test]

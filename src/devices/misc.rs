@@ -1,11 +1,6 @@
 /// Helper function to convert cpal sample format to string
 pub(super) fn format_to_string(format: cpal::SampleFormat) -> String {
-    match format {
-        cpal::SampleFormat::F32 => "f32".to_string(),
-        cpal::SampleFormat::I16 => "i16".to_string(),
-        cpal::SampleFormat::U16 => "u16".to_string(),
-        _ => "unknown".to_string(),
-    }
+    format.to_string()
 }
 
 /// ASIO device prefix. Device identifiers starting with "ASIO:" will use the
@@ -67,6 +62,54 @@ pub(super) fn match_device_priority(
         .filter(|(_, (_, name))| name.eq_ignore_ascii_case(identifier))
         .collect();
     (names.len() == 1).then(|| names[0].0)
+}
+
+/// Resolve an old Windows shortened label to one unambiguous full name.
+///
+/// Older listings removed a shared prefix and outer parentheses. This accepts
+/// only that exact old spelling when it identifies one endpoint in the supplied
+/// same-direction list. A complete-name match always takes precedence.
+#[must_use]
+pub fn resolve_windows_legacy_device_name(names: &[&str], identifier: &str) -> Option<usize> {
+    if names
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(identifier))
+    {
+        return None;
+    }
+    let parts = |name: &str| {
+        let start = name.find('(')?;
+        let end = name.rfind(')')?;
+        let prefix = name[..start].trim();
+        if prefix.is_empty() || start + 1 >= end {
+            return None;
+        }
+        Some((
+            prefix.to_uppercase(),
+            name[start + 1..end].trim().to_string(),
+        ))
+    };
+    let mut result = None;
+    for (index, name) in names.iter().enumerate() {
+        let Some((prefix, short)) = parts(name) else {
+            continue;
+        };
+        if short != identifier {
+            continue;
+        }
+        let repeated = names
+            .iter()
+            .filter(|other| parts(other).is_some_and(|(p, _)| p == prefix))
+            .count()
+            > 1;
+        if repeated {
+            if result.is_some() {
+                return None;
+            }
+            result = Some(index);
+        }
+    }
+    result
 }
 
 pub(super) fn summarize_available_device_names(

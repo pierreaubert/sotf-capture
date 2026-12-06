@@ -565,6 +565,16 @@ fn capture_native(
     if cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }
+    #[cfg(target_os = "ios")]
+    {
+        let active = crate::ios::active_measurement_sample_rate()?;
+        if request.sample_rate_hz != active {
+            return Err(format!(
+                "capture plan uses {} Hz but the active iOS route uses {active} Hz; regenerate the stimulus at the active rate",
+                request.sample_rate_hz
+            ));
+        }
+    }
     let host = crate::devices::get_host_for_device(Some(&request.output_device));
     let output = crate::devices::find_device(&host, &request.output_device, false)?;
     let output_config = exact_config(

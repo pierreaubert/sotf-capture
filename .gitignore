@@ -6,6 +6,7 @@ Cargo.lock
 *.csv
 *.wav
 *.png
+*.bak
 *~
 __pycache__
 
