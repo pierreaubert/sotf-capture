@@ -932,6 +932,57 @@ fn longest_pre_silence<'a>(
     best
 }
 
+/// Detect whether an active sweep reference has a piecewise/non-uniform
+/// instantaneous frequency rate (such as `OctaveSweep` from
+/// `gen_log_sweep_octave_scaled`) rather than a constant-rate Farina
+/// exponential sine sweep.
+///
+/// Farina's harmonic-impulse separation (`dt_k = T * ln(k) / ln(f2/f1)`) is
+/// mathematically valid only when `d(ln f)/dt` is constant across the sweep.
+/// On a piecewise octave-scaled sweep, the midpoint instantaneous frequency
+/// deviates dramatically from the geometric mean `sqrt(f1 * f2)`.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Sample counts and zero-crossing counts are converted to f64 for frequency ratios."
+)]
+pub(super) fn is_nonuniform_sweep_rate(
+    reference: &[f32],
+    sweep_range: (f32, f32),
+    sample_rate: u32,
+) -> bool {
+    let (f1, f2) = if sweep_range.0 <= sweep_range.1 {
+        (f64::from(sweep_range.0), f64::from(sweep_range.1))
+    } else {
+        (f64::from(sweep_range.1), f64::from(sweep_range.0))
+    };
+    if !(f1 > 0.0 && f2 > f1 * 2.0 && sample_rate > 0) {
+        return false;
+    }
+    let active = super::quality::active_reference_span(reference);
+    if active.len() < 256 {
+        return false;
+    }
+    let start = (active.len() * 45) / 100;
+    let end = (active.len() * 55) / 100;
+    if end <= start + 8 {
+        return false;
+    }
+    let window = &active[start..end];
+    let crossings = window
+        .windows(2)
+        .filter(|pair| (pair[0] <= 0.0 && pair[1] > 0.0) || (pair[0] >= 0.0 && pair[1] < 0.0))
+        .count();
+    let duration_s = (end - start) as f64 / f64::from(sample_rate);
+    let measured_hz = crossings as f64 / (2.0 * duration_s);
+    let ratio = f2 / f1;
+    let expected_hz = (f1 / ratio.ln()) * (ratio.powf(0.55) - ratio.powf(0.45)) / 0.10;
+    if !expected_hz.is_finite() || expected_hz <= 0.0 {
+        return false;
+    }
+    let rel = measured_hz / expected_hz;
+    !(0.70..=1.35).contains(&rel)
+}
+
 /// Post-process the raw takes of one channel: per-take clock-drift
 /// correction, robust multi-take averaging for repeat captures, WAV/CSV
 /// output, and the per-take quality report.
@@ -1307,6 +1358,17 @@ pub(super) fn analyze_sweep_takes(
         for (freq, spl) in analysis.frequencies.iter().zip(analysis.spl_db.iter_mut()) {
             *spl -= comp.interpolate_at(*freq);
         }
+    }
+
+    // Farina harmonic separation assumes a constant logarithmic sweep rate.
+    // On piecewise octave-scaled sweeps (`OctaveSweep`), the fixed-lag
+    // harmonic windows land inside wrapped room reverb and report bogus THD;
+    // clear them so structured quality reports `Unknown` and CSV writes `NaN`.
+    if let Some(range) = sweep_range
+        && is_nonuniform_sweep_rate(analysis_reference, range, analysis_sample_rate)
+    {
+        analysis.thd_percent.fill(f32::NAN);
+        analysis.harmonic_distortion_db.clear();
     }
 
     let single_snr_windows = single_take.then(|| {

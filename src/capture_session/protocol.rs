@@ -76,11 +76,18 @@ pub fn prepare_capture_stimulus(
         return Err("capture waveform generator returned an empty signal".into());
     }
     // Smooth on/off edges to avoid broadband clicks contaminating the timing fit.
-    let fade_samples = (f64::from(rate) * 0.005).round() as usize;
-    for signal in [&mut chirp, &mut sweep] {
-        apply_fade_in(signal, fade_samples);
-        apply_fade_out(signal, fade_samples);
-    }
+    // Chirps start at 2 kHz so 5 ms spans 10 full cycles; the measurement sweep
+    // starts at `plan.sweep.start_hz` (often 15-20 Hz), so scale its fade-in to
+    // at least half a cycle at `start_hz` to prevent sub-cycle start clicks.
+    let chirp_fade = (f64::from(rate) * 0.005).round() as usize;
+    apply_fade_in(&mut chirp, chirp_fade);
+    apply_fade_out(&mut chirp, chirp_fade);
+    let sweep_fade_in_secs = (0.5 / plan.sweep.start_hz.max(1.0)).max(0.005);
+    let sweep_fade_in = ((f64::from(rate) * sweep_fade_in_secs).round() as usize)
+        .min(sweep.len() / 8);
+    let sweep_fade_out = chirp_fade.min(sweep.len() / 8);
+    apply_fade_in(&mut sweep, sweep_fade_in);
+    apply_fade_out(&mut sweep, sweep_fade_out);
     let quiet = rate as usize / 2;
     let start_chirp_offset = quiet;
     let sweep_offset = start_chirp_offset + chirp.len() + quiet;
