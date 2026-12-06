@@ -612,6 +612,7 @@ mod tests {
                     timing_limit_hz: 1250.0,
                     low_hz: 20.0,
                     high_hz: 20000.0,
+                    impulsive_noise_pmr_db: None,
                 }),
                 issues: Vec::new(),
                 quality_findings: Vec::new(),

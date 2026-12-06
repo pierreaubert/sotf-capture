@@ -27,7 +27,7 @@ mod presentation;
 mod probe;
 #[cfg(all(feature = "test-util", feature = "capture-io"))]
 pub mod qualification;
-mod quality;
+pub(crate) mod quality;
 mod record;
 mod recorder;
 mod recording_session;
@@ -50,6 +50,7 @@ pub use continuity::{
 pub use fake::{FakeAudioConfig, FakeAudioProfile, FakePlayback, FakeRecorder, VirtualWire};
 pub use generate::*;
 pub use level_meter::{CaptureLevelMeter, CaptureLevelSnapshot, GainAdvice, LevelZone};
+pub use quality::{IMPULSIVE_NOISE_PMR_WARN_DB, ImpulsiveNoiseDetection, detect_impulsive_noise};
 pub use misc::*;
 #[cfg(all(target_os = "linux", target_env = "gnu", feature = "pipewire-io"))]
 pub use pipewire_playback::{PipeWirePlayback, pipewire_backend_applies};

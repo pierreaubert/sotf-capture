@@ -808,6 +808,7 @@ fn canonical_phase_requires_complete_quality_and_retains_frequency_gate() {
             timing_limit_hz: 1250.0,
             low_hz: 20.0,
             high_hz: 20000.0,
+            impulsive_noise_pmr_db: None,
         });
     }
     let config = crate::capture_session::manifest::recording_configuration(&report).unwrap();

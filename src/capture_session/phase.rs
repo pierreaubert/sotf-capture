@@ -53,6 +53,10 @@ pub struct CapturePhaseArtifacts {
     pub low_hz: f64,
     /// Upper calibrated sweep frequency; not itself a coherent-use guarantee.
     pub high_hz: f64,
+    /// Guski–Vorländer non-causal peak-to-median block-RMS ratio (dB) when an
+    /// impulsive room disturbance (cough, click, glitch) was detected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impulsive_noise_pmr_db: Option<f64>,
 }
 
 /// Indirect STI QA for one deconvolved IR, or `None` when unsuitable.
@@ -204,6 +208,24 @@ pub(super) fn write_phase(
         }
     };
 
+    let impulsive_noise_pmr_db = crate::signal_recorder::quality::detect_impulsive_noise(
+        &response.impulse_response,
+        causal_len,
+        plan.sample_rate_hz,
+    )
+    .and_then(|det| {
+        if det.is_impulsive {
+            log::warn!(
+                "take-{index:03}: impulsive noise detected in deconvolved sweep (PMR {:.1} dB > {:.1} dB)",
+                det.peak_to_median_db,
+                crate::signal_recorder::quality::IMPULSIVE_NOISE_PMR_WARN_DB,
+            );
+            Some(det.peak_to_median_db)
+        } else {
+            None
+        }
+    });
+
     let impulse_csv_file = format!("take-{index:03}-ir.csv");
     let artifacts = CapturePhaseArtifacts {
         response_file: format!("take-{index:03}-phase.csv"),
@@ -214,6 +236,7 @@ pub(super) fn write_phase(
         timing_limit_hz: (25_000.0 / residual_us).min(high_hz),
         low_hz,
         high_hz,
+        impulsive_noise_pmr_db,
     };
     let mut ir_csv = String::from("time_ms,amplitude\n");
     for (n, sample) in causal_ir.iter().enumerate() {

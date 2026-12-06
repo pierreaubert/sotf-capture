@@ -594,6 +594,104 @@ pub(super) fn build_capture_quality(
     report
 }
 
+/// Peak-to-median block-RMS threshold (dB) above which non-causal energy in a
+/// deconvolved sweep IR indicates an impulsive transient disturbance (door slam,
+/// cough, mic bump, or buffer glitch) rather than stationary room noise
+/// (Guski & Vorländer, *J. Acoust. Soc. Am.* 2014).
+pub const IMPULSIVE_NOISE_PMR_WARN_DB: f64 = 12.0;
+
+/// Minimum peak block RMS relative to the causal IR peak (dB) required before
+/// flagging impulsive noise, preventing numerical roundoff in noiseless
+/// synthetic captures from triggering false positives.
+const IMPULSIVE_NOISE_FLOOR_REL_DB: f64 = -70.0;
+
+/// Result of a Guski–Vorländer non-causal impulsive-noise check on a periodic
+/// deconvolved sweep impulse response.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImpulsiveNoiseDetection {
+    /// Ratio `20 * log10(max_block_rms / median_block_rms)` in dB across
+    /// 20 ms blocks in the harmonic-free non-causal IR region.
+    pub peak_to_median_db: f64,
+    /// `true` when `peak_to_median_db` exceeds [`IMPULSIVE_NOISE_PMR_WARN_DB`]
+    /// and the transient energy is above [`IMPULSIVE_NOISE_FLOOR_REL_DB`]
+    /// relative to the causal IR peak.
+    pub is_impulsive: bool,
+}
+
+/// Detect non-stationary impulsive noise (clicks, coughs, bumps, glitches)
+/// during a swept-sine capture from its full periodic deconvolved IR.
+///
+/// Stationary background noise spreads uniformly across the non-causal region
+/// `[causal_len .. harmonic_guard]`, yielding a low peak-to-median block-RMS
+/// ratio (~2–5 dB). A transient impulse during the sweep deconvolves into a
+/// localized burst in the non-causal region with a much higher peak-to-median
+/// ratio. The trailing 15% of `full_ir` is excluded so negative-lag Farina
+/// harmonic distortion impulses (`H2..H5`) are not mistaken for room impulses.
+///
+/// Returns `None` when `full_ir` lacks enough non-causal samples for at least
+/// 4 analysis blocks or when the causal IR peak is zero.
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Block sample counts are converted to f64 for RMS normalization."
+)]
+pub fn detect_impulsive_noise(
+    full_ir: &[f64],
+    causal_len: usize,
+    sample_rate_hz: u32,
+) -> Option<ImpulsiveNoiseDetection> {
+    if sample_rate_hz == 0 || causal_len == 0 || causal_len >= full_ir.len() {
+        return None;
+    }
+    let causal_peak = full_ir[..causal_len]
+        .iter()
+        .map(|s| s.abs())
+        .fold(0.0_f64, f64::max);
+    if !causal_peak.is_finite() || causal_peak <= 0.0 {
+        return None;
+    }
+    // Exclude the trailing 15% where Farina negative-lag harmonics wrap.
+    let harmonic_guard = (full_ir.len() * 85) / 100;
+    if harmonic_guard <= causal_len {
+        return None;
+    }
+    let region = &full_ir[causal_len..harmonic_guard];
+    let block_len = ((sample_rate_hz as usize) / 50).max(64);
+    if region.len() < block_len * 4 {
+        return None;
+    }
+    let mut rms_blocks: Vec<f64> = region
+        .chunks_exact(block_len)
+        .map(|block| {
+            let mean_sq = block.iter().map(|s| s * s).sum::<f64>() / block.len() as f64;
+            mean_sq.sqrt()
+        })
+        .collect();
+    let max_rms = rms_blocks.iter().copied().fold(0.0_f64, f64::max);
+    if !max_rms.is_finite() || max_rms <= 0.0 {
+        return Some(ImpulsiveNoiseDetection {
+            peak_to_median_db: 0.0,
+            is_impulsive: false,
+        });
+    }
+    rms_blocks.sort_by(f64::total_cmp);
+    let median_rms = rms_blocks[rms_blocks.len() / 2];
+    let rel_to_peak_db = 20.0 * (max_rms / causal_peak).log10();
+    let peak_to_median_db = if median_rms > 1e-18 {
+        20.0 * (max_rms / median_rms).log10()
+    } else if rel_to_peak_db > IMPULSIVE_NOISE_FLOOR_REL_DB {
+        60.0
+    } else {
+        0.0
+    };
+    let is_impulsive = peak_to_median_db > IMPULSIVE_NOISE_PMR_WARN_DB
+        && rel_to_peak_db > IMPULSIVE_NOISE_FLOOR_REL_DB;
+    Some(ImpulsiveNoiseDetection {
+        peak_to_median_db,
+        is_impulsive,
+    })
+}
+
 /// Log the quality verdict for a take. Untrustworthy takes do not fail the
 /// capture (the silence/clip/lag gates already hard-fail); they surface as a
 /// warning until the UI confirmation flow lands (Task 9).
@@ -609,6 +707,61 @@ pub(super) fn log_capture_quality(report: &MeasurementQualityReport, log_tag: &s
             "[{log_tag}] Take quality: NOT trustworthy (score {:.2}): {}",
             report.score,
             report.issues.join("; "),
+        );
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Deterministic xorshift PRNG state maps u64 to [-1, 1] synthetic noise."
+)]
+mod impulsive_noise_tests {
+    use super::*;
+
+    #[test]
+    fn clean_and_stationary_noise_irs_are_not_flagged_as_impulsive() {
+        let mut clean = vec![0.0_f64; 65_536];
+        clean[40] = 1.0;
+        let clean_res = detect_impulsive_noise(&clean, 8_192, 48_000).unwrap();
+        assert!(!clean_res.is_impulsive);
+
+        // Stationary uniform white noise across the non-causal region.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut noisy = vec![0.0_f64; 65_536];
+        noisy[40] = 1.0;
+        for sample in &mut noisy[8_192..] {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *sample = ((state as f64 / u64::MAX as f64) * 2.0 - 1.0) * 1e-3;
+        }
+        let noisy_res = detect_impulsive_noise(&noisy, 8_192, 48_000).unwrap();
+        assert!(
+            !noisy_res.is_impulsive,
+            "stationary white noise should not trigger impulsive warning: {noisy_res:?}"
+        );
+    }
+
+    #[test]
+    fn transient_burst_in_noncausal_region_triggers_impulsive_detection() {
+        let mut state = 0x1234_5678_9ABC_DEF0_u64;
+        let mut ir = vec![0.0_f64; 65_536];
+        ir[40] = 1.0;
+        for sample in &mut ir[8_192..] {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *sample = ((state as f64 / u64::MAX as f64) * 2.0 - 1.0) * 1e-3;
+        }
+        // Inject a localized 10 ms transient burst (~26 dB above the noise floor).
+        for sample in &mut ir[20_000..20_480] {
+            *sample += 0.03;
+        }
+        let res = detect_impulsive_noise(&ir, 8_192, 48_000).unwrap();
+        assert!(
+            res.is_impulsive && res.peak_to_median_db > IMPULSIVE_NOISE_PMR_WARN_DB,
+            "transient burst must be detected as impulsive noise: {res:?}"
         );
     }
 }
