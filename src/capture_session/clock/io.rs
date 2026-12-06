@@ -636,6 +636,25 @@ pub fn process_capture_session_with_options(
             "localization".into(),
         ],
     };
+    // Intersect all microphone calibration frequency spans once so minor
+    // endpoint differences (e.g. 19.95 vs 20.0 Hz) never break GD-Opt exact
+    // response-grid equality across takes.
+    let mut session_low_hz = manifest.plan.sweep.start_hz;
+    let mut session_high_hz = manifest.plan.sweep.end_hz;
+    for calibration in &manifest.calibrations {
+        if let Ok(comp) = math_audio_dsp::analysis::MicrophoneCompensation::from_file(
+            &output_directory.join(&calibration.file),
+        ) {
+            if let Some(&first) = comp.frequencies.first() {
+                session_low_hz = session_low_hz.max(f64::from(first));
+            }
+            if let Some(&last) = comp.frequencies.last() {
+                session_high_hz = session_high_hz.min(f64::from(last));
+            }
+        }
+    }
+    let session_band_hz = (session_low_hz < session_high_hz).then_some((session_low_hz, session_high_hz));
+
     let mut take_fits = Vec::new();
     for (index, take) in manifest.takes.iter().enumerate() {
         // Analyze the retained original-clock snapshot so the imported evidence
@@ -694,7 +713,7 @@ pub fn process_capture_session_with_options(
                 corrected.provenance.residual_uncertainty_us,
             )
         {
-            match crate::capture_session::phase::write_phase(
+            match crate::capture_session::phase::write_phase_with_bounds(
                 samples,
                 &expected,
                 &manifest.plan,
@@ -702,6 +721,7 @@ pub fn process_capture_session_with_options(
                 output_directory,
                 index,
                 residual_us,
+                session_band_hz,
             ) {
                 Ok(artifacts) => analysis.common_reference = Some(artifacts),
                 Err(error) => analysis

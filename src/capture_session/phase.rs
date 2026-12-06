@@ -86,15 +86,7 @@ fn take_sti(impulse_response: &[f64], sample_rate_hz: u32) -> Option<CaptureStiR
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Keep the ordered acquisition and artifact-processing phases together so cleanup and provenance remain explicit."
-)]
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    reason = "FFT indices use f64 time and frequency coordinates; calibration interpolation accepts f32 frequencies."
-)]
+#[cfg(test)]
 pub(super) fn write_phase(
     samples: &[f32],
     stimulus: &CaptureStimulus,
@@ -103,6 +95,38 @@ pub(super) fn write_phase(
     output: &Path,
     index: usize,
     residual_us: f64,
+) -> Result<CapturePhaseArtifacts, String> {
+    write_phase_with_bounds(
+        samples,
+        stimulus,
+        plan,
+        calibration,
+        output,
+        index,
+        residual_us,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "Keep the ordered acquisition and artifact-processing phases together so cleanup and provenance remain explicit."
+)]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "FFT indices use f64 time and frequency coordinates; calibration interpolation accepts f32 frequencies."
+)]
+pub(super) fn write_phase_with_bounds(
+    samples: &[f32],
+    stimulus: &CaptureStimulus,
+    plan: &CaptureSessionPlan,
+    calibration: &Path,
+    output: &Path,
+    index: usize,
+    residual_us: f64,
+    session_band_hz: Option<(f64, f64)>,
 ) -> Result<CapturePhaseArtifacts, String> {
     if !residual_us.is_finite() || residual_us <= 0.0 {
         return Err("phase requires a finite positive timing bound".into());
@@ -122,15 +146,19 @@ pub(super) fn write_phase(
     let reference_f64: Vec<_> = reference.iter().map(|&x| f64::from(x)).collect();
     let response = deconvolve_common_clock(&capture_f64, &reference_f64, plan.sample_rate_hz)?;
     let compensation = MicrophoneCompensation::from_file(calibration)?;
-    let low_hz = plan.sweep.start_hz.max(f64::from(
+    let mut low_hz = plan.sweep.start_hz.max(f64::from(
         *compensation
             .frequencies
             .first()
             .ok_or("empty calibration")?,
     ));
-    let high_hz = plan.sweep.end_hz.min(f64::from(
+    let mut high_hz = plan.sweep.end_hz.min(f64::from(
         *compensation.frequencies.last().ok_or("empty calibration")?,
     ));
+    if let Some((sess_lo, sess_hi)) = session_band_hz {
+        low_hz = low_hz.max(sess_lo);
+        high_hz = high_hz.min(sess_hi);
+    }
     if low_hz >= high_hz {
         return Err("calibration does not cover the sweep".into());
     }
@@ -146,11 +174,38 @@ pub(super) fn write_phase(
         })
         .collect();
     let response = response.with_magnitude_gains(&gains)?;
-    let mut csv = String::from("frequency_hz,spl_db,phase_deg\n");
+    // Export a compact hybrid frequency grid (<= ~4,096 rows): full native FFT
+    // bin resolution up to 500 Hz for room modes, and a deterministic log-spaced
+    // stride above 500 Hz so long/96 kHz sweeps stay well under autoeq's 16 MiB
+    // response cap while preserving exact grid equality across session takes.
+    let mut csv = String::with_capacity(128 * 1024);
+    csv.push_str("frequency_hz,spl_db,phase_deg\n");
     let mut rows = 0;
+    let log_ratio = if high_hz > 500.0 {
+        (high_hz / 500.0).powf(1.0 / 2048.0)
+    } else {
+        1.0
+    };
+    let mut last_emitted_hz = 0.0_f64;
+    let last_in_band = response
+        .spectrum
+        .len()
+        .checked_sub(1)
+        .and_then(|max_i| {
+            (0..=max_i)
+                .rev()
+                .find(|&i| {
+                    let f = i as f64 * bin_hz;
+                    f >= low_hz && f <= high_hz
+                })
+        });
     for (i, bin) in response.spectrum.iter().enumerate() {
         let frequency = i as f64 * bin_hz;
         if frequency < low_hz || frequency > high_hz {
+            continue;
+        }
+        let is_last = Some(i) == last_in_band;
+        if frequency > 500.0 && !is_last && frequency < last_emitted_hz * log_ratio {
             continue;
         }
         let magnitude = 20.0 * bin.norm().log10();
@@ -159,6 +214,7 @@ pub(super) fn write_phase(
         }
         writeln!(csv, "{frequency},{magnitude},{}", bin.arg().to_degrees())
             .map_err(|e| e.to_string())?;
+        last_emitted_hz = frequency;
         rows += 1;
     }
     if rows < 2 {
