@@ -121,6 +121,7 @@ type WriterThread = JoinHandle<Result<Vec<CapturedFile>, String>>;
 
 pub(super) struct FileSpool {
     sender: Option<mpsc::SyncSender<Batch>>,
+    recycle: mpsc::Receiver<Vec<f32>>,
     worker: Option<WriterThread>,
     error: Arc<Mutex<Option<String>>>,
     pending: Vec<Vec<f32>>,
@@ -144,8 +145,9 @@ impl FileSpool {
         let writers = (0..inputs)
             .map(|_| MonoWriter::new(root, rate, &mut wrap))
             .collect::<Result<Vec<_>, _>>()?;
-        let (sender, receiver) =
-            mpsc::sync_channel::<Batch>(crate::limits::file_queue_chunks(inputs, rate)?);
+        let queue_cap = crate::limits::file_queue_chunks(inputs, rate)?;
+        let (sender, receiver) = mpsc::sync_channel::<Batch>(queue_cap);
+        let (recycle_tx, recycle) = mpsc::sync_channel::<Vec<f32>>(queue_cap);
         let error = Arc::new(Mutex::new(None));
         let worker_error = Arc::clone(&error);
         let completed = Arc::new(AtomicUsize::new(0));
@@ -153,7 +155,7 @@ impl FileSpool {
         let worker = std::thread::Builder::new()
             .name("capture-wav-writer".into())
             .spawn(move || {
-                let result = write_batches(writers, receiver, &worker_completed);
+                let result = write_batches(writers, receiver, &recycle_tx, &worker_completed);
                 if let Err(message) = &result {
                     *worker_error
                         .lock()
@@ -164,6 +166,7 @@ impl FileSpool {
             .map_err(|error| format!("cannot start capture writer: {error}"))?;
         Ok(Self {
             sender: Some(sender),
+            recycle,
             worker: Some(worker),
             error,
             pending: (0..inputs)
@@ -202,7 +205,11 @@ impl FileSpool {
         let pending = &mut self.pending[channel];
         pending.push(sample);
         if pending.len() == FILE_CHUNK_FRAMES {
-            let samples = std::mem::replace(pending, Vec::with_capacity(FILE_CHUNK_FRAMES));
+            let next_buf = self
+                .recycle
+                .try_recv()
+                .unwrap_or_else(|_| Vec::with_capacity(FILE_CHUNK_FRAMES));
+            let samples = std::mem::replace(pending, next_buf);
             let sent = self
                 .sender
                 .as_ref()
@@ -287,11 +294,14 @@ impl Drop for FileSpool {
 fn write_batches(
     mut writers: Vec<MonoWriter>,
     receiver: mpsc::Receiver<Batch>,
+    recycle: &mpsc::SyncSender<Vec<f32>>,
     completed: &AtomicUsize,
 ) -> Result<Vec<CapturedFile>, String> {
-    for (channel, samples) in receiver {
+    for (channel, mut samples) in receiver {
         writers[channel].write(&samples)?;
         completed.fetch_add(1, Ordering::Release);
+        samples.clear();
+        let _ = recycle.try_send(samples);
     }
     writers.into_iter().map(MonoWriter::finish).collect()
 }

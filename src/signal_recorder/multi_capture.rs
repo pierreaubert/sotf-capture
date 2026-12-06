@@ -468,18 +468,26 @@ fn drain_storage(
         }
         // Drain only a bounded snapshot. A running producer must not keep this
         // control loop busy forever and prevent cancellation/other-device polling.
-        for _ in 0..input.consumer.slots() / input.routes.len() {
+        let stride = input.routes.len();
+        let frames = input.consumer.slots() / stride;
+        if frames == 0 {
+            continue;
+        }
+        let Ok(chunk) = input.consumer.read_chunk(frames * stride) else {
+            return Err("capture frame became incomplete".into());
+        };
+        let (first, second) = chunk.as_slices();
+        let mut iter = first.iter().chain(second.iter()).copied();
+        for _ in 0..frames {
             for (index, _) in &input.routes {
                 if storage.count(*index) >= limit {
                     return Err("capture exceeded bounded recording storage".into());
                 }
-                let sample = input
-                    .consumer
-                    .pop()
-                    .map_err(|_| "capture frame became incomplete")?;
+                let sample = iter.next().ok_or("capture frame became incomplete")?;
                 storage.push(*index, sample)?;
             }
         }
+        chunk.commit_all();
     }
     Ok(())
 }
