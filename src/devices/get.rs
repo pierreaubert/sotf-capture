@@ -468,8 +468,12 @@ pub fn get_device_supported_sample_rates(device_identifier: Option<&str>) -> Opt
     let mut sample_rates = std::collections::HashSet::new();
     if let Ok(configs) = device.supported_output_configs() {
         for config in configs {
-            sample_rates.insert(config.min_sample_rate());
-            sample_rates.insert(config.max_sample_rate());
+            if super::classify::is_plausible_sample_rate(config.min_sample_rate()) {
+                sample_rates.insert(config.min_sample_rate());
+            }
+            if super::classify::is_plausible_sample_rate(config.max_sample_rate()) {
+                sample_rates.insert(config.max_sample_rate());
+            }
             // Add common rates if in range
             for &rate in &[44100u32, 48000, 88200, 96000, 176_400, 192_000] {
                 if rate >= config.min_sample_rate() && rate <= config.max_sample_rate() {

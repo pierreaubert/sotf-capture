@@ -1,11 +1,10 @@
-use super::device::device_matches_str;
 use super::filter::filter_advertised_sample_rates;
 use super::find::find_real_output_device;
 use super::misc::ASIO_DEVICE_PREFIX;
 use super::misc::build_sample_rate_candidates;
 use super::misc::probe_channel_order;
 use cpal::Sample;
-use cpal::traits::{DeviceTrait, HostTrait};
+use cpal::traits::DeviceTrait;
 use std::sync::Arc;
 
 /// Check if a device identifier requests an ASIO device.
@@ -41,17 +40,24 @@ pub fn verify_working_sample_rate(
     // transparently via its built-in resampler, and the test stream can interfere with
     // the real playback stream on PipeWire's ALSA compatibility layer.
     #[cfg(target_os = "linux")]
-    if is_pipewire() {
+    if is_pipewire()
+        && !device_identifier.is_some_and(|id| {
+            let lower = id.to_ascii_lowercase();
+            lower.starts_with("alsa:hw:")
+                || lower.starts_with("hw:")
+                || lower.starts_with("alsa:plughw:")
+                || lower.starts_with("plughw:")
+        })
+    {
         log::info!(
             "[AUDIO] PipeWire detected, skipping sample rate verification (using {requested_rate}Hz)"
         );
         return Some(requested_rate);
     }
 
-    let host = cpal::default_host();
+    let host = super::get_host_for_device(device_identifier);
     let device = if let Some(id) = device_identifier {
-        let devices = host.output_devices().ok()?;
-        devices.into_iter().find(|d| device_matches_str(d, id))?
+        super::find_device(&host, id, false).ok()?
     } else {
         find_real_output_device(&host)?
     };
@@ -239,10 +245,8 @@ pub fn verify_working_sample_rate(
 /// Check if a device name looks like a virtual null/discard sink that won't produce real audio.
 #[must_use]
 pub fn is_null_device(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    lower.contains("discard all samples")
-        || lower.contains("null")
-        || (lower.contains("generate zero") && lower.contains("capture"))
+    super::classify::classify_device(name, None) == super::classify::DeviceClass::Null
+        || name.to_lowercase().contains("null")
 }
 
 /// Detect if `PipeWire` is the active audio server on Linux.

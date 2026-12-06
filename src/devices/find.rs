@@ -81,6 +81,28 @@ pub fn find_device(
         .collect();
 
     let matched = match_device_priority(&device_info, identifier);
+    #[cfg(target_os = "linux")]
+    let matched = matched.or_else(|| {
+        // On Linux ALSA, deduplicate_linux_devices collapses multiple PCM
+        // aliases (hw:, plughw:, front:, ...) of one physical card under one
+        // display name. Resolve an exact display-name match via pcm_role_rank
+        // so selecting any deduplicated card name succeeds consistently.
+        let exact_name_indices: Vec<usize> = device_info
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, name))| name.eq_ignore_ascii_case(identifier))
+            .map(|(i, _)| i)
+            .collect();
+        if exact_name_indices.len() >= 2 {
+            exact_name_indices.into_iter().max_by_key(|&i| {
+                let (id, name) = &device_info[i];
+                let key = if id.is_empty() { name.as_str() } else { id.as_str() };
+                super::classify::pcm_role_rank(key)
+            })
+        } else {
+            None
+        }
+    });
     #[cfg(target_os = "windows")]
     let matched = matched.or_else(|| {
         if is_asio {

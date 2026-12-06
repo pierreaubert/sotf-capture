@@ -402,6 +402,24 @@ pub(crate) fn merge_linux_device_groups(
 
         let mut merged = group[best_idx].clone();
 
+        // When a software conversion wrapper (e.g. `plughw:`) wins over direct
+        // `hw:`, cpal's software-PCM fallback often probes stereo (2 ch) even
+        // on 8/16/24-channel interfaces. Preserve the physical `hw:` sibling's
+        // wider native channel count when available.
+        let hw_channels = group
+            .iter()
+            .filter(|d| {
+                let id = d.device_id.as_deref().unwrap_or(&d.name).to_ascii_lowercase();
+                id.starts_with("alsa:hw:") || id.starts_with("hw:")
+            })
+            .filter_map(|d| d.default_config.as_ref().map(|c| c.channels))
+            .max();
+        if let (Some(hw_ch), Some(cfg)) = (hw_channels, merged.default_config.as_mut())
+            && hw_ch > cfg.channels
+        {
+            cfg.channels = hw_ch;
+        }
+
         // The default flag is a property of the card, not of one PCM
         // alias; keep it if any variant was the system default.
         if group.iter().any(|d| d.is_default) {
