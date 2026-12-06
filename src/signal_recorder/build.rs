@@ -34,17 +34,29 @@ impl SequentialPlayback {
         let first = cursor.load(Ordering::Relaxed);
         let frames = data.len() / self.channels;
         let segment = self.silence_frames + self.signal.len();
-        for (index, frame) in data.chunks_exact_mut(self.channels).enumerate() {
-            let position = first + index;
-            if position < self.silence_frames || position >= self.total_frames {
-                continue;
-            }
-            let relative = position - self.silence_frames;
-            let route = relative / segment;
-            let sample = relative % segment;
-            if sample < self.signal.len() {
-                frame[self.routes[route] as usize] =
-                    T::from_sample(self.signal[sample].clamp(-1.0, 1.0));
+        if segment > 0 && !self.routes.is_empty() && first < self.total_frames {
+            let active_start = self.silence_frames.saturating_sub(first).min(frames);
+            let active_end = self.total_frames.saturating_sub(first).min(frames);
+            if active_start < active_end {
+                let first_rel = first + active_start - self.silence_frames;
+                let mut route = first_rel / segment;
+                let mut sample = first_rel % segment;
+                let sig_len = self.signal.len();
+                for frame in data
+                    .chunks_exact_mut(self.channels)
+                    .skip(active_start)
+                    .take(active_end - active_start)
+                {
+                    if sample < sig_len && route < self.routes.len() {
+                        frame[self.routes[route] as usize] =
+                            T::from_sample(self.signal[sample].clamp(-1.0, 1.0));
+                    }
+                    sample += 1;
+                    if sample == segment {
+                        sample = 0;
+                        route += 1;
+                    }
+                }
             }
         }
         cursor.store(

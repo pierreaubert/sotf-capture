@@ -18,15 +18,22 @@ where
         return 0;
     }
 
-    let mut written = 0;
-    for frame in data.chunks_exact(channels) {
-        let sample = <f32 as cpal::FromSample<T>>::from_sample_(frame[channel_idx]);
-        if producer.push(sample).is_err() {
-            break;
-        }
-        written += 1;
+    let frames = data.len() / channels;
+    let writable = producer.slots().min(frames);
+    if writable == 0 {
+        return 0;
     }
-    written
+    let Ok(mut chunk) = producer.write_chunk_uninit(writable) else {
+        return 0;
+    };
+    let (first, second) = chunk.as_mut_slices();
+    for (frame_idx, slot) in first.iter_mut().chain(second.iter_mut()).enumerate() {
+        let sample = <f32 as cpal::FromSample<T>>::from_sample_(data[frame_idx * channels + channel_idx]);
+        slot.write(sample);
+    }
+    // SAFETY: Every slot in `0..writable` was initialized above.
+    unsafe { chunk.commit(writable) };
+    writable
 }
 
 #[cfg(feature = "capture-io")]

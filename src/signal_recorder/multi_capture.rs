@@ -158,38 +158,64 @@ where
             invalid: true,
         };
     }
-    for (index, frame) in data.chunks_exact(channels).enumerate() {
-        if selected.iter().any(|channel| {
-            !<f32 as cpal::FromSample<T>>::from_sample_(frame[usize::from(*channel)]).is_finite()
-        }) {
+    let total_frames = data.len() / channels;
+    let stride = selected.len();
+    let max_frames = (producer.slots() / stride).min(total_frames);
+    if max_frames == 0 {
+        if total_frames > 0 {
+            failed.store(true, Ordering::Relaxed);
+        }
+        return CaptureWrite {
+            frames: 0,
+            invalid: false,
+        };
+    }
+    let Ok(mut chunk) = producer.write_chunk_uninit(max_frames * stride) else {
+        failed.store(true, Ordering::Relaxed);
+        return CaptureWrite {
+            frames: 0,
+            invalid: true,
+        };
+    };
+    let (first, second) = chunk.as_mut_slices();
+    let first_len = first.len();
+    let mut written_frames = 0;
+    let mut out_idx = 0;
+    for (frame_idx, frame) in data.chunks_exact(channels).take(max_frames).enumerate() {
+        let frame_start = out_idx;
+        let mut frame_valid = true;
+        for &channel in selected {
+            let sample = <f32 as cpal::FromSample<T>>::from_sample_(frame[usize::from(channel)]);
+            if !sample.is_finite() {
+                frame_valid = false;
+                break;
+            }
+            if out_idx < first_len {
+                first[out_idx].write(sample);
+            } else {
+                second[out_idx - first_len].write(sample);
+            }
+            out_idx += 1;
+        }
+        if !frame_valid {
+            // Commit only complete valid frames preceding the non-finite sample.
+            // SAFETY: Every slot in `0..frame_start` was initialized with finite samples.
+            unsafe { chunk.commit(frame_start) };
             failed.store(true, Ordering::Relaxed);
             return CaptureWrite {
-                frames: index,
+                frames: frame_idx,
                 invalid: true,
             };
         }
-        // The single producer owns these slots; the consumer can only free
-        // more. Reserve a whole frame logically before publishing its samples.
-        if producer.slots() < selected.len() {
-            failed.store(true, Ordering::Relaxed);
-            return CaptureWrite {
-                frames: index,
-                invalid: false,
-            };
-        }
-        for channel in selected {
-            let sample = <f32 as cpal::FromSample<T>>::from_sample_(frame[usize::from(*channel)]);
-            if producer.push(sample).is_err() {
-                failed.store(true, Ordering::Relaxed);
-                return CaptureWrite {
-                    frames: index,
-                    invalid: true,
-                };
-            }
-        }
+        written_frames += 1;
+    }
+    // SAFETY: Every slot in `0..(written_frames * stride)` was initialized above.
+    unsafe { chunk.commit(written_frames * stride) };
+    if written_frames < total_frames {
+        failed.store(true, Ordering::Relaxed);
     }
     CaptureWrite {
-        frames: data.len() / channels,
+        frames: written_frames,
         invalid: false,
     }
 }
