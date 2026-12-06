@@ -790,7 +790,11 @@ fn estimate_sweep_arrival(
     let margin = (f64::from(rate) / 4.0)
         .min(sweep.len() as f64 / 2.0)
         .max(64.0);
-    let start = (predicted_start - margin).max(0.0) as usize;
+    // Keep the pre-arrival margin tight (at most 80 ms, ~27 m) so negative-lag
+    // Farina harmonic pre-echoes on short sweeps cannot trigger the first-arrival
+    // picker ahead of the true direct peak.
+    let pre_margin = margin.min((f64::from(rate) * 0.08).max(64.0));
+    let start = (predicted_start - pre_margin).max(0.0) as usize;
     let stop = (predicted_start + sweep.len() as f64 + margin)
         .min(recorded.len() as f64)
         .max(0.0) as usize;
@@ -1321,6 +1325,11 @@ fn loopback_cells(
         let sigma_time = (arrival.sigma_samples.powi(2) + loopback.arrival.sigma_samples.powi(2))
             .sqrt()
             / skew_ratio;
+        let mic_pos_sigma_m = mic
+            .position_uncertainty_mm
+            .filter(|u| u.is_finite() && *u >= 0.0)
+            .unwrap_or(0.0)
+            / 1000.0;
         cells.push(RangeCell {
             microphone_id: mic.id.clone(),
             distance_m: Some(distance),
@@ -1330,7 +1339,7 @@ fn loopback_cells(
                 rate,
                 sound_speed,
                 sound_speed_uncertainty,
-                mic_bias_residual_m,
+                mic_bias_residual_m + mic_pos_sigma_m,
             ),
             arrival_samples: Some(arrival.direct_samples),
             reference_arrival_samples: Some(loopback.arrival.direct_samples),
@@ -1421,6 +1430,11 @@ fn emitter_cells(
         let sigma_time = clock_samples.map_or(f64::INFINITY, |clock| {
             (arrival.sigma_samples.powi(2) + clock.powi(2)).sqrt()
         });
+        let mic_pos_sigma_m = mic
+            .position_uncertainty_mm
+            .filter(|u| u.is_finite() && *u >= 0.0)
+            .unwrap_or(0.0)
+            / 1000.0;
         cells.push(RangeCell {
             microphone_id: mic.id.clone(),
             distance_m: Some(distance),
@@ -1430,7 +1444,7 @@ fn emitter_cells(
                 rate,
                 sound_speed,
                 sound_speed_uncertainty,
-                mic_bias_residual_m,
+                mic_bias_residual_m + mic_pos_sigma_m,
             ),
             arrival_samples: Some(arrival.direct_samples),
             reference_arrival_samples: None,
@@ -1465,9 +1479,12 @@ fn relative_cells(
             .take_indices
             .iter()
             .find(|index| report.takes[**index].raw.microphone_id == mic.id)
-            .and_then(|index| arrivals.get(index))
-            .and_then(|arrival| arrival.ok())
-            .map(|arrival| (mic.id.clone(), arrival))
+            .and_then(|index| {
+                arrivals
+                    .get(index)
+                    .and_then(|arrival| arrival.ok())
+                    .map(|arrival| (mic.id.clone(), report.takes[*index].raw.device_id.as_str(), arrival))
+            })
     });
     let mut cells = Vec::new();
     for mic in &report.plan.microphones {
@@ -1490,10 +1507,14 @@ fn relative_cells(
                 continue;
             }
         };
-        let Some((_, first)) = reference else {
+        let Some((_, first_device_id, first)) = reference else {
             cells.push(refused_cell(&mic.id, "arrival_low_confidence"));
             continue;
         };
+        if report.takes[*take_index].raw.device_id != first_device_id {
+            cells.push(refused_cell(&mic.id, "multi_device_unreferenced"));
+            continue;
+        }
         let delay = (arrival.direct_samples - first.direct_samples) / skew_ratio;
         let sigma = if arrival.sigma_samples.is_finite() && first.sigma_samples.is_finite() {
             Some((arrival.sigma_samples.powi(2) + first.sigma_samples.powi(2)).sqrt() / skew_ratio)
@@ -1915,11 +1936,24 @@ pub(super) fn localize_session_with_bench(
         joint: None,
         issues: Vec::new(),
     };
-    let mut skews: Vec<f64> = fits
-        .iter()
-        .filter_map(|fit| fit.map(|fit| fit.skew.skew_ppm))
-        .collect();
+    // Pool clock skew per input device so multi-device rigs with distinct
+    // crystal oscillators do not falsely reject one device's takes as outliers.
+    let mut skews_by_device: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
+    let mut skews: Vec<f64> = Vec::new();
+    for (take, fit) in report.takes.iter().zip(fits.iter()) {
+        if let Some(fit) = fit {
+            skews.push(fit.skew.skew_ppm);
+            skews_by_device
+                .entry(take.raw.device_id.as_str())
+                .or_default()
+                .push(fit.skew.skew_ppm);
+        }
+    }
     let pooled = pooled_skew_ppm(&mut skews);
+    let pooled_by_device: BTreeMap<&str, Option<f64>> = skews_by_device
+        .into_iter()
+        .map(|(device, mut vals)| (device, pooled_skew_ppm(&mut vals)))
+        .collect();
     let rate = report.plan.sample_rate_hz;
     let layout = &report.stimulus;
     let sweep: Vec<f32> = match super::clock::io::artifact(output, "stimulus.wav")
@@ -1953,7 +1987,13 @@ pub(super) fn localize_session_with_bench(
     let mut arrivals: BTreeMap<usize, Result<SweepArrival, &'static str>> = BTreeMap::new();
     for group in &all_groups {
         for take_index in &group.take_indices {
-            let arrival = take_sweep_arrival(report, output, *take_index, fits, pooled, &sweep);
+            let device_pooled = pooled_by_device
+                .get(report.takes[*take_index].raw.device_id.as_str())
+                .copied()
+                .flatten()
+                .or(pooled);
+            let arrival =
+                take_sweep_arrival(report, output, *take_index, fits, device_pooled, &sweep);
             if matches!(arrival, Err("clock_outlier")) {
                 let take_id = &report.takes[*take_index].raw.take_id;
                 issues.push(format!(
