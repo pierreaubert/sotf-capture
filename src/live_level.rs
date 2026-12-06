@@ -160,22 +160,25 @@ fn analyze_frame(
     dropped_samples: u64,
     gap: bool,
 ) -> Result<LiveLevelFrame, String> {
-    let nonfinite_samples = samples.iter().filter(|sample| !sample.is_finite()).count();
-    let clipped_samples = samples
-        .iter()
-        .filter(|sample| sample.is_finite() && sample.abs() >= 1.0)
-        .count();
+    let mut nonfinite_samples = 0_usize;
+    let mut clipped_samples = 0_usize;
+    let mut sum_sq = 0.0_f64;
+    let mut peak = 0.0_f64;
+    for &sample in samples {
+        if sample.is_finite() {
+            let abs = f64::from(sample.abs());
+            if abs >= 1.0 {
+                clipped_samples += 1;
+            }
+            sum_sq += abs * abs;
+            peak = peak.max(abs);
+        } else {
+            nonfinite_samples += 1;
+        }
+    }
     let continuous = !gap && nonfinite_samples == 0;
     let (rms_dbfs, peak_dbfs, frequencies_hz, spectrum_peak_dbfs) = if continuous {
-        let mean_square = samples
-            .iter()
-            .map(|sample| f64::from(*sample).powi(2))
-            .sum::<f64>()
-            / samples.len() as f64;
-        let peak = samples
-            .iter()
-            .map(|sample| f64::from(sample.abs()))
-            .fold(0.0, f64::max);
+        let mean_square = sum_sq / samples.len() as f64;
         let (frequencies, spectrum, _) = analyzer.welch(samples, config.sample_rate_hz, 0.0)?;
         if spectrum.iter().any(|value| !value.is_finite()) {
             return Err("live spectrum estimator returned nonfinite values".into());
@@ -218,18 +221,24 @@ fn enqueue_input<T>(
     T: cpal::SizedSample,
     f32: cpal::FromSample<T>,
 {
-    let first_index = received.fetch_add((data.len() / channels) as u64, Ordering::Relaxed);
-    let mut lost = 0;
-    for (offset, frame) in data.chunks_exact(channels).enumerate() {
-        let sample = frame[channel].to_sample::<f32>();
-        if producer
-            .push((first_index + offset as u64, sample))
-            .is_err()
-        {
-            lost += 1;
+    let total_frames = data.len() / channels;
+    let first_index = received.fetch_add(total_frames as u64, Ordering::Relaxed);
+    let writable = producer.slots().min(total_frames);
+    let lost = total_frames - writable;
+    if writable > 0
+        && let Ok(mut chunk) = producer.write_chunk_uninit(writable)
+    {
+        let (first, second) = chunk.as_mut_slices();
+        for (offset, slot) in first.iter_mut().chain(second.iter_mut()).enumerate() {
+            let sample = data[offset * channels + channel].to_sample::<f32>();
+            slot.write((first_index + offset as u64, sample));
         }
+        // SAFETY: Every slot in `0..writable` was initialized above.
+        unsafe { chunk.commit(writable) };
     }
-    dropped.fetch_add(lost, Ordering::Relaxed);
+    if lost > 0 {
+        dropped.fetch_add(lost as u64, Ordering::Relaxed);
+    }
 }
 
 fn build_stream<T>(
@@ -397,17 +406,20 @@ pub fn stream_live_levels(
         if failed.load(Ordering::Relaxed) {
             return Err("live input stream failed; device released".into());
         }
-        while samples.len() < config.fft_size {
-            match consumer.pop() {
-                Ok((index, sample)) => {
-                    if last_sample_index.is_some_and(|previous| index != previous + 1) {
-                        gap = true;
-                    }
-                    last_sample_index = Some(index);
-                    samples.push(sample);
+        let needed = config.fft_size - samples.len();
+        let readable = consumer.slots().min(needed);
+        if readable > 0
+            && let Ok(chunk) = consumer.read_chunk(readable)
+        {
+            let (first, second) = chunk.as_slices();
+            for &(index, sample) in first.iter().chain(second.iter()) {
+                if last_sample_index.is_some_and(|previous| index != previous + 1) {
+                    gap = true;
                 }
-                Err(_) => break,
+                last_sample_index = Some(index);
+                samples.push(sample);
             }
+            chunk.commit_all();
         }
         if samples.len() == config.fft_size {
             let total_drops = dropped.load(Ordering::Relaxed);
