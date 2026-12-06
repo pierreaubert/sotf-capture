@@ -175,17 +175,25 @@ fn wake_attempt(
     cancel: Option<&CancelFlag>,
     log_tag: &str,
 ) -> bool {
-    if recorder
-        .start(
-            input_device_name,
-            &[input_channel],
-            sample_rate,
-            record_secs,
-        )
-        .is_err()
-    {
+    let Ok(negotiated) = recorder.start(
+        input_device_name,
+        &[input_channel],
+        sample_rate,
+        record_secs,
+    ) else {
         let _ = cancel_wait(Duration::from_millis(WAKE_ERROR_BACKOFF_MS), cancel);
         return false;
+    };
+    // Wait for the input stream to deliver real frames (bounded by a short
+    // startup budget) rather than assuming a fixed 50 ms sleep is enough for
+    // slow USB/WASAPI/CoreAudio devices.
+    let ready_deadline = Instant::now() + Duration::from_millis(WAKE_PRE_SETTLE_MS.max(500));
+    while recorder.captured_samples() == 0 && Instant::now() < ready_deadline {
+        if recorder.check_health().is_err() || cancel_wait(Duration::from_millis(10), cancel).is_err()
+        {
+            let _ = recorder.stop();
+            return false;
+        }
     }
     if cancel_wait(Duration::from_millis(WAKE_PRE_SETTLE_MS), cancel).is_err() {
         let _ = recorder.stop();
@@ -224,7 +232,15 @@ fn wake_attempt(
     let Some(input_samples) = take.recorded_per_channel.first() else {
         return false;
     };
-    match estimate_lag_or_advise(burst, input_samples, log_tag) {
+    let reference: std::borrow::Cow<'_, [f32]> = if negotiated.sample_rate == sample_rate {
+        std::borrow::Cow::Borrowed(burst)
+    } else {
+        match super::record::resample_reference_signal(burst, sample_rate, negotiated.sample_rate) {
+            Ok(resampled) => std::borrow::Cow::Owned(resampled),
+            Err(_) => return false,
+        }
+    };
+    match estimate_lag_or_advise(&reference, input_samples, log_tag) {
         Ok(lag) => check_lag_lock(&lag, log_tag).is_ok(),
         Err(_) => false,
     }

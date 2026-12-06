@@ -265,9 +265,10 @@ fn wake_session_chain<R: SessionResult>(
 
     let rate = session.plan().sample_rate_hz;
     let burst = wake_burst_samples(rate, session.plan().sweep.amplitude as f32);
-    let Some(first_source) = session.plan().sources.first() else {
+    if session.plan().sources.is_empty() {
         return Ok(());
-    };
+    }
+    let wake_output_channel = super::timing_emitter_channel(session);
     let inputs: Vec<CaptureInput> = session
         .plan()
         .microphones
@@ -298,7 +299,7 @@ fn wake_session_chain<R: SessionResult>(
             MultiCaptureRequest {
                 inputs: inputs.clone(),
                 output_device: session.plan().output_device.clone(),
-                output_channel: first_source.output_channel,
+                output_channel: wake_output_channel,
                 output_stream_width: plan_output_stream_width(session),
                 output_overrides: Vec::new(),
                 sample_rate_hz: rate,
