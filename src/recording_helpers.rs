@@ -511,8 +511,6 @@ pub fn load_recording_quality_sidecar(
     })?;
     if sidecar.version != RECORDING_QUALITY_SIDECAR_VERSION
         || sidecar.session_sha256 != recording_session_sha256(recordings_json)
-        || recording_session_modified_unix_nanos(recordings_json_path).ok()
-            != Some(sidecar.session_modified_unix_nanos)
     {
         return Ok(None);
     }
@@ -648,6 +646,15 @@ pub fn recording_stimulus_entries_from_sources(
 /// the same frequency grid; fill only the missing fields and only
 /// when the grids line up.
 pub fn enrich_results_from_take_csvs(recordings: &mut [ChannelRecording]) {
+    enrich_results_from_take_csvs_in(recordings, None);
+}
+
+/// Like [`enrich_results_from_take_csvs`], resolving relative `csv_path` entries
+/// against `session_dir` when supplied instead of the process working directory.
+pub fn enrich_results_from_take_csvs_in(
+    recordings: &mut [ChannelRecording],
+    session_dir: Option<&std::path::Path>,
+) {
     for recording in recordings.iter_mut() {
         let Some(result) = recording.result.as_mut() else {
             continue;
@@ -663,12 +670,21 @@ pub fn enrich_results_from_take_csvs(recordings: &mut [ChannelRecording]) {
         let Some(csv_path) = result.csv_path.clone() else {
             continue;
         };
+        let resolved_path = {
+            let candidate = std::path::Path::new(&csv_path);
+            if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else if let Some(dir) = session_dir {
+                dir.join(candidate)
+            } else {
+                candidate.to_path_buf()
+            }
+        };
         // Parse a bounded private copy, including if the source grows or is
         // replaced while a frontend is loading the session.
-        let Ok(bytes) = crate::artifacts::read_file(
-            std::path::Path::new(&csv_path),
-            crate::artifacts::MAX_METADATA_BYTES,
-        ) else {
+        let Ok(bytes) =
+            crate::artifacts::read_file(&resolved_path, crate::artifacts::MAX_METADATA_BYTES)
+        else {
             continue;
         };
         let Ok(mut snapshot) = tempfile::NamedTempFile::with_suffix(".csv") else {

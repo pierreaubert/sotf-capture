@@ -230,17 +230,19 @@ pub fn write_analysis_csv_extended(
         // measured at this frequency. Write an explicit NaN marker instead
         // of fabricating a clean 0% result; the shared CSV reader accepts
         // it and downstream finite-value checks can keep it unavailable.
-        let thd = result
-            .thd_percent
-            .get(i)
-            .map_or_else(|| "NaN".to_string(), |value| format!("{value:.6}"));
-        let rt60 = result.rt60_ms.get(i).copied().unwrap_or(0.0);
-        let c50 = result.clarity_c50_db.get(i).copied().unwrap_or(0.0);
-        let c80 = result.clarity_c80_db.get(i).copied().unwrap_or(0.0);
-        let gd = result.excess_group_delay_ms.get(i).copied().unwrap_or(0.0);
+        let fmt_opt = |series: &[f32], decimals: usize| -> String {
+            series.get(i).copied().filter(|v| v.is_finite()).map_or_else(
+                || "NaN".to_string(),
+                |value| format!("{value:.decimals$}"),
+            )
+        };
+        let thd = fmt_opt(&result.thd_percent, 6);
+        let rt60 = fmt_opt(&result.rt60_ms, 3);
+        let c50 = fmt_opt(&result.clarity_c50_db, 3);
+        let c80 = fmt_opt(&result.clarity_c80_db, 3);
+        let gd = fmt_opt(&result.excess_group_delay_ms, 6);
 
-        let mut row =
-            format!("{freq:.6},{spl:.3},{phase:.6},{thd},{rt60:.3},{c50:.3},{c80:.3},{gd:.6}");
+        let mut row = format!("{freq:.6},{spl:.3},{phase:.6},{thd},{rt60},{c50},{c80},{gd}");
         if let Some(values) = coherence {
             let _ = write!(row, ",{:.4}", values[i]);
         }
