@@ -20,7 +20,7 @@ math-dsp = { version = "0.5", git = "https://github.com/pierreaubert/math-audio"
 # Private rubato 5.0.0 fork (exact variable-ratio sizing, prepared cutoff
 # tables), shared from math-audio so offline reference resampling matches the
 # engine's resampler parameters. A sibling math-audio checkout is required.
-rubato = { version = "5.0.0",  package = "sotf-rubato",  git = "https://github.com/pierreaubert/sotf-3rdparties", rev = "05f47ae9a5cede49d35f85b311c63459c2722130" }
+rubato = { version = "5.0.0",  package = "sotf-rubato",  git = "https://github.com/pierreaubert/sotf-3rdparties", rev = "e2bd32ed1594103ad31a77b79ae078ff0cf8f395" }
 audioadapter-buffers = "5"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"

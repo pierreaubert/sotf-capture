@@ -3120,7 +3120,7 @@ dependencies = [
 [[package]]
 name = "sotf-rubato"
 version = "5.0.0"
-source = "git+https://github.com/pierreaubert/sotf-3rdparties?rev=05f47ae9a5cede49d35f85b311c63459c2722130#05f47ae9a5cede49d35f85b311c63459c2722130"
+source = "git+https://github.com/pierreaubert/sotf-3rdparties?rev=e2bd32ed1594103ad31a77b79ae078ff0cf8f395#e2bd32ed1594103ad31a77b79ae078ff0cf8f395"
 dependencies = [
  "audioadapter",
  "audioadapter-buffers",
