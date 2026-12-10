@@ -32,7 +32,7 @@ rustfft = "6.4"
 rtrb = "0.4"
 chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2.0.17"
-math-rir = { version = "0.5", git = "https://github.com/pierreaubert/math-audio", rev = "7373753147899a886ab716bb7749e4ee11feef18" }
+math-rir = { version = "0.5.12", git = "https://github.com/pierreaubert/math-audio", rev = "7373753147899a886ab716bb7749e4ee11feef18" }
 # Cross-platform audio I/O (CoreAudio/RemoteIO backend on iOS). The iOS app
 # must still configure AVAudioSession (category, mic permission) — see README.md §iOS.
 # Optional so tvOS (no cpal backend: mach2 refuses tvOS) builds DSP-only
@@ -57,15 +57,15 @@ libspa = { version = "0.8", optional = true }
 libspa-sys = { version = "0.8", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
 
 [target.'cfg(unix)'.dependencies]
 # O_NOFOLLOW prevents imported session members from escaping through symlinks.
-libc = "0.2"
+libc = "=0.2.191"
 
 [target.'cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox"))'.dependencies]
 # Safe atomic no-replace directory publication; already used by tempfile.
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1.1.5", features = ["fs"] }
 
 # CLI-only: the binary is skipped without `capture-io`, and tvOS ships no
 # CLI (ctrlc's nix backend needs fork/exec, absent from tvOS libc).
@@ -94,7 +94,7 @@ stats_alloc = "0.1.10"
 
 [target.'cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))'.dev-dependencies]
 # Optional benchmark CPU-clock diagnostics, without unsafe code in this crate.
-rustix = { version = "1", features = ["time"] }
+rustix = { version = "1.1.5", features = ["time"] }
 
 [[test]]
 name = "callback_no_log"
