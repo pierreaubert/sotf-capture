@@ -2,6 +2,45 @@
 
 User-facing changes to `sotf-capture` are recorded here.
 
+## [Unreleased]
+
+### Changed
+
+- Phase analysis applies Lundeby (1995) IR noise-floor truncation before STI analysis, and sweep quality adds
+  Guski-Vorländer impulsive-noise detection on deconvolved sweeps.
+- SPL calibration offset is aligned to the peak-level contract via RMS·√2.
+- The recorder adds fractional-sample repeat alignment and tolerates a single mislocked take when at least
+  three takes survive.
+- Sessions honor the selected takes, pad DOA windows in reflections, check raw CTC clipping, and expose a
+  loopback `output_channel`; `emitter_delay_calibration_ms` is added and resampler sweep/decay bounds verified.
+- Single-sweep coherence uses the deconvolved IR causal/non-causal coherence.
+- Performance: localization FIRs use O(N log N) FFT linear convolution; live, spool, and realtime paths use
+  chunked `rtrb` I/O with single-pass frame statistics; `CaptureLevelMeter` defers dBFS `log10`/`sqrt` from
+  the callback to the snapshot; parsed `MicrophoneCompensation` is cached per microphone and the localization
+  sweep bandpass is precomputed; the wizard replaces full-curve JSON DOM snapshots with streaming revision hashes.
+- Devices share a process-wide ASIO host singleton on Windows; ASIO and device helpers route through exact
+  lookup, and Linux ALSA lookup is unified with hardware channel width preserved and null sinks filtered.
+- Dependencies are rev-pinned at lockfile commits, `math-audio` is pinned to rev 73737531, `rubato` is aligned
+  to the sotf-3rdparties source, crate versions are aligned, and `rust-version` is declared.
+
+### Fixed
+
+- Calibration files support `.cal`/`.frd` comments with frequencies sorted and deduplicated; in-memory SPL is
+  calibrated and validated upfront with CLI pre-warp clipping removed.
+- Phase export writes a compact hybrid CSV grid intersected with session calibration bounds, coherent phase
+  export works on realistic surveys/rolloffs, and circular IRs are cropped.
+- Localization pools skew per device, guards cross-device `RelativeOnly`, includes microphone position
+  uncertainty, and tightens the pre-arrival window.
+- Farina THD is guarded on piecewise `OctaveSweep` with bass-sweep fade-in scaled; the repeat-sweep quality
+  gate is band-limited and its noise floor normalized to the transfer function.
+- CLI and artifacts wire Ctrl-C cancellation, atomic plan-process staging, group-commit atomicity, and fd flags.
+- The wizard halts a batch on `Error` and invalidates stale auxiliary captures; CSV writes NaN for missing
+  acoustic series and supports session-dir enrichment; the wake burst is resampled to the input rate and waits
+  for the first frame.
+- I/O strengthens atomic ordering, unifies the clipping threshold, and fixes the multi-mic meter; presentation
+  tolerates transient driver timestamp inversion; PipeWire drains playback presentation and no longer logs in
+  the realtime callback.
+
 ## 0.6.0 — 2026-10-18
 
 ### Changed
