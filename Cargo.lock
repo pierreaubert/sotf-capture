@@ -3055,7 +3055,7 @@ dependencies = [
 [[package]]
 name = "sofa-reader"
 version = "0.2.2"
-source = "git+https://github.com/pierreaubert/sofa-reader#8e6926b1bd90fcdd88c172cf30fda09588c8b4f7"
+source = "git+https://github.com/pierreaubert/sofa-reader?rev=8e6926b1bd90fcdd88c172cf30fda09588c8b4f7#8e6926b1bd90fcdd88c172cf30fda09588c8b4f7"
 dependencies = [
  "anyhow",
  "bincode",
@@ -3107,7 +3107,7 @@ dependencies = [
 [[package]]
 name = "sotf-metaheuristics-nature"
 version = "10.1.0"
-source = "git+https://github.com/pierreaubert/sotf-3rdparties#05f47ae9a5cede49d35f85b311c63459c2722130"
+source = "git+https://github.com/pierreaubert/sotf-3rdparties?rev=e2bd32ed1594103ad31a77b79ae078ff0cf8f395#e2bd32ed1594103ad31a77b79ae078ff0cf8f395"
 dependencies = [
  "getrandom 0.4.3",
  "num-traits",
@@ -3120,7 +3120,7 @@ dependencies = [
 [[package]]
 name = "sotf-rubato"
 version = "5.0.0"
-source = "git+https://github.com/pierreaubert/sotf-3rdparties#05f47ae9a5cede49d35f85b311c63459c2722130"
+source = "git+https://github.com/pierreaubert/sotf-3rdparties?rev=05f47ae9a5cede49d35f85b311c63459c2722130#05f47ae9a5cede49d35f85b311c63459c2722130"
 dependencies = [
  "audioadapter",
  "audioadapter-buffers",
