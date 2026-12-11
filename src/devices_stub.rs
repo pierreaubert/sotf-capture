@@ -116,6 +116,10 @@ fn tvos_config_supported(config: &AudioConfig) -> bool {
 /// # Errors
 ///
 /// Never fails; the `Result` mirrors the fallible cpal-backed signature.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Result mirrors the fallible cpal-backed signature on other platforms"
+)]
 pub fn get_audio_devices() -> Result<HashMap<String, Vec<AudioDevice>>, String> {
     let mut devices_map = HashMap::new();
     devices_map.insert("input".to_string(), Vec::new());
@@ -140,6 +144,10 @@ pub fn get_audio_devices() -> Result<HashMap<String, Vec<AudioDevice>>, String> 
 ///
 /// # Errors
 /// Never fails; the `Result` mirrors the fallible cpal-backed signature.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Result mirrors the fallible cpal-backed signature on other platforms"
+)]
 pub fn list_input_devices() -> Result<Vec<AudioDevice>, String> {
     Ok(Vec::new())
 }
@@ -149,6 +157,10 @@ pub fn list_input_devices() -> Result<Vec<AudioDevice>, String> {
 ///
 /// # Errors
 /// Never fails; the `Result` mirrors the fallible cpal-backed signature.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Result mirrors the fallible cpal-backed signature on other platforms"
+)]
 pub fn list_output_devices() -> Result<Vec<AudioDevice>, String> {
     Ok(vec![AudioDevice {
         device_id: Some(TVOS_SYSTEM_OUTPUT_ID.to_string()),
