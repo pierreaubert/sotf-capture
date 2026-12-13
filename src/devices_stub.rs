@@ -71,8 +71,9 @@ pub const ASIO_DEVICE_PREFIX: &str = "ASIO:";
 /// Whether an identifier names a Windows ASIO device (never on tvOS).
 #[must_use]
 pub fn is_asio_device(identifier: &str) -> bool {
-    identifier.len() >= ASIO_DEVICE_PREFIX.len()
-        && identifier[..ASIO_DEVICE_PREFIX.len()].eq_ignore_ascii_case(ASIO_DEVICE_PREFIX)
+    identifier
+        .get(..ASIO_DEVICE_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(ASIO_DEVICE_PREFIX))
 }
 
 /// Strip a Windows ASIO device prefix, if present.

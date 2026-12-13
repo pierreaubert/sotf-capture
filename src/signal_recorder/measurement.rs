@@ -16,19 +16,23 @@ pub(super) fn measurement_amplitude_from_level_db(level_db: f32) -> f32 {
 
 #[cfg(feature = "capture-io")]
 pub(super) fn measurement_sample_format_rank(sample_format: cpal::SampleFormat) -> u8 {
+    // Best first: native float path, then integer formats by bit depth
+    // (quantization SNR grows ~6.02 dB per bit). The old table ranked
+    // I64/U64 last, so an 8-bit format beat 16/64-bit ones and threw
+    // away at least 48 dB of dynamic range.
     match sample_format {
         cpal::SampleFormat::F32 => 0,
         cpal::SampleFormat::F64 => 1,
-        cpal::SampleFormat::I32 => 2,
-        cpal::SampleFormat::I24 => 3,
-        cpal::SampleFormat::I16 => 4,
-        cpal::SampleFormat::I8 => 5,
-        cpal::SampleFormat::U32 => 6,
+        cpal::SampleFormat::I64 => 2,
+        cpal::SampleFormat::U64 => 3,
+        cpal::SampleFormat::I32 => 4,
+        cpal::SampleFormat::U32 => 5,
+        cpal::SampleFormat::I24 => 6,
         cpal::SampleFormat::U24 => 7,
-        cpal::SampleFormat::U16 => 8,
-        cpal::SampleFormat::U8 => 9,
-        cpal::SampleFormat::I64 => 10,
-        cpal::SampleFormat::U64 => 11,
+        cpal::SampleFormat::I16 => 8,
+        cpal::SampleFormat::U16 => 9,
+        cpal::SampleFormat::I8 => 10,
+        cpal::SampleFormat::U8 => 11,
         _ => 12,
     }
 }

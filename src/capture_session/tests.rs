@@ -588,3 +588,52 @@ fn unknown_fields_are_not_silently_ignored() {
     value["microphones"][0]["gain"] = serde_json::json!(12);
     assert!(serde_json::from_value::<CaptureSessionPlan>(value).is_err());
 }
+
+#[test]
+fn bass_weighted_sweep_minimum_samples_uses_weighted_duration() {
+    // With bass weighting the played span is
+    // log2(100/20)*3 + log2(10)*1.5 + log2(20)*0.75 = 15.19 s
+    // (729126 samples at 48 kHz; Wolfram check 5), even when the nominal
+    // duration is sub-sample. The old check used the nominal product
+    // (1e-5 * 48000 = 0.48 < 2) and rejected the plan.
+    let mut value = plan();
+    value.sweep.duration_secs = 1e-5;
+    value.sweep.bass_octave_duration_s = Some(3.0);
+    assert!(value.validate().is_ok());
+}
+
+#[test]
+fn plan_take_limit_accounts_for_handoff_artifact_budget() {
+    // Handoff publication inventories up to 7 artifacts per take plus
+    // one calibration per microphone and fixed session files, against
+    // the 4096-artifact budget in autoeq-core. 35 sources x 20 mics =
+    // 700 takes passed the old plain 1024-take cap, then failed handoff
+    // publication after the whole capture; it must fail up front.
+    let mut value = plan();
+    let mic_template = value.microphones[0].clone();
+    value.microphones = (0_u16..20)
+        .map(|channel| {
+            let mut mic = mic_template.clone();
+            mic.id = format!("mic-{channel}");
+            mic.device = format!("device-{channel}");
+            mic.input_channel = channel;
+            if let Some(position) = mic.position_m.as_mut() {
+                position[0] = f64::from(channel);
+            }
+            mic
+        })
+        .collect();
+    let source_template = value.sources[0].clone();
+    value.sources = (0_u16..35)
+        .map(|channel| {
+            let mut source = source_template.clone();
+            source.id = format!("source-{channel}");
+            source.output_channel = channel;
+            source
+        })
+        .collect();
+    let error = value
+        .validate()
+        .expect_err("700 takes exceed the handoff artifact budget");
+    assert!(error.0.contains("artifact"), "{error}");
+}

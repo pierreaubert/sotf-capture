@@ -153,6 +153,11 @@ pub fn effective_acquisition_config(
             start_freq,
             end_freq,
             amp,
+        }
+        | SignalParams::SynchronizedSweep {
+            start_freq,
+            end_freq,
+            amp,
         } => [start_freq, end_freq, amp]
             .into_iter()
             .all(|value| value.is_finite()),
@@ -223,6 +228,36 @@ pub fn effective_acquisition_config(
             math_audio_dsp::signals::frames_for(requested_signal_duration_secs, sample_rate_hz)
         }
         (
+            SignalType::SynchronizedSweep | SignalType::Sweep,
+            SignalParams::SynchronizedSweep {
+                start_freq,
+                end_freq,
+                amp,
+            },
+        )
+        | (
+            SignalType::SynchronizedSweep,
+            SignalParams::Sweep {
+                start_freq,
+                end_freq,
+                amp,
+            },
+        ) => {
+            config.amplitude_peak = Some(*amp);
+            config.low_frequency_hz = Some(*start_freq);
+            config.high_frequency_hz = Some(*end_freq);
+            // Mirror gen_synchronized_log_sweep_info exactly: it uses
+            // the raw start frequency, so clamping f1 to >= 1 Hz here
+            // miscounted generated frames below 1 Hz by over 2x.
+            let f1 = f64::from(*start_freq);
+            let f2 = f64::from(*end_freq).max(f1 * 1.001);
+            let ln_ratio = (f2 / f1).ln();
+            let l_approx = f64::from(requested_signal_duration_secs) / ln_ratio;
+            let k = (f1 * l_approx).round().max(1.0);
+            let duration_s = (k / f1) * ln_ratio;
+            (duration_s * sample_rate).round().max(1.0) as usize
+        }
+        (
             SignalType::Sweep,
             SignalParams::OctaveSweep {
                 start_freq,
@@ -278,7 +313,9 @@ pub fn effective_acquisition_config(
                 amp2,
             },
         ) => {
-            config.amplitude_peak = Some(amp1.abs().max(amp2.abs()));
+            // The generator sums the two sines (normalizing only when
+            // a1 + a2 > 1), so the peak bound is the sum, not the max.
+            config.amplitude_peak = Some((amp1.abs() + amp2.abs()).min(1.0));
             config.low_frequency_hz = Some((*freq1).min(*freq2));
             config.high_frequency_hz = Some((*freq1).max(*freq2));
             math_audio_dsp::signals::frames_for(requested_signal_duration_secs, sample_rate_hz)
@@ -511,6 +548,8 @@ pub fn load_recording_quality_sidecar(
     })?;
     if sidecar.version != RECORDING_QUALITY_SIDECAR_VERSION
         || sidecar.session_sha256 != recording_session_sha256(recordings_json)
+        || recording_session_modified_unix_nanos(recordings_json_path).ok()
+            != Some(sidecar.session_modified_unix_nanos)
     {
         return Ok(None);
     }
@@ -727,6 +766,13 @@ pub fn enrich_results_from_take_csvs_in(
                 );
             }
         }
+        if result.thd_db.is_none() {
+            result.thd_db = RecordingResult::compute_thd_db_series(
+                &result.magnitude_db,
+                result.thd_percent.as_deref(),
+                result.harmonic_distortion_db.as_deref(),
+            );
+        }
     }
 }
 
@@ -851,6 +897,7 @@ pub const DEFAULT_SWEEP_END_FREQ: f32 = 20000.0;
 pub fn signal_type_for(recording_signal_type: RecordingSignalType) -> SignalType {
     match recording_signal_type {
         RecordingSignalType::Sweep => SignalType::Sweep,
+        RecordingSignalType::SynchronizedSweep => SignalType::SynchronizedSweep,
         RecordingSignalType::WhiteNoise => SignalType::WhiteNoise,
         RecordingSignalType::PinkNoise => SignalType::PinkNoise,
         RecordingSignalType::Mls => SignalType::Mls,
@@ -1040,6 +1087,15 @@ pub fn capture_signal_params(
             amp,
         },
         SignalType::Dirac => SignalParams::Dirac { amp },
+        // A synchronized sweep has no bass-octave variant; routing it
+        // through the sweep catch-all built OctaveSweep params whenever
+        // bass settings were present, which generation then rejected
+        // as a type/params mismatch.
+        SignalType::SynchronizedSweep => SignalParams::SynchronizedSweep {
+            start_freq: sweep_start_freq,
+            end_freq: sweep_end_freq,
+            amp,
+        },
         // Matches the frontends' historical catch-all: unexpected signal
         // types degrade to a sweep rather than failing the capture.
         _ => sweep_params_from_config(
@@ -1444,6 +1500,7 @@ mod tests {
             spectrogram_db: None,
             quality: None,
             stimulus_config: None,
+            ..Default::default()
         };
         let mut take = ChannelRecording::new(0, "L".to_string());
         take.result = Some(fr_only(vec![100.0, 1000.0]));
@@ -1959,6 +2016,106 @@ mod tests {
     }
 
     #[test]
+    fn sidecar_rejected_after_same_content_session_rewrite() {
+        // session_modified_unix_nanos exists to detect a same-content
+        // rewrite of recordings.json; the loader must compare it, not
+        // only the SHA-256 (which is unchanged by a rewrite).
+        let directory = tempfile::tempdir().unwrap();
+        let session_path = directory.path().join(RECORDINGS_FILENAME);
+        let session_bytes = br#"{"version":1}"#;
+        save_recording_session_json(&session_path, session_bytes).unwrap();
+        save_recording_quality_sidecar_with_stimuli(&session_path, session_bytes, vec![], vec![])
+            .unwrap();
+        assert!(
+            load_recording_quality_sidecar(&session_path, session_bytes)
+                .unwrap()
+                .is_some()
+        );
+        let file = std::fs::File::options()
+            .write(true)
+            .open(&session_path)
+            .unwrap();
+        file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            load_recording_quality_sidecar(&session_path, session_bytes).unwrap(),
+            None,
+            "same-content rewrite must not re-attach stale quality evidence"
+        );
+    }
+
+    #[test]
+    fn two_tone_level_dbfs_uses_summed_peak() {
+        // Equal-frequency tones add in phase: true peak is a1 + a2 = 0.8,
+        // not max(a1, a2) = 0.4 (a 6.0206 dB error; Wolfram check 3).
+        let config = effective_acquisition_config(
+            SignalType::TwoTone,
+            &SignalParams::TwoTone {
+                freq1: 1000.0,
+                amp1: 0.4,
+                freq2: 1000.0,
+                amp2: 0.4,
+            },
+            1.0,
+            48_000,
+        )
+        .unwrap();
+        assert!((config.amplitude_peak.unwrap() - 0.8).abs() < 1e-6);
+        assert!((config.level_dbfs.unwrap() - 20.0 * 0.8_f32.log10()).abs() < 1e-4);
+    }
+
+    #[test]
+    fn capture_signal_params_synchronized_sweep_ignores_bass() {
+        // The catch-all used to build OctaveSweep params for a
+        // SynchronizedSweep request carrying bass settings, which
+        // prepare_measurement_signal then rejected as a type mismatch.
+        let params = capture_signal_params(
+            SignalType::SynchronizedSweep,
+            20.0,
+            20_000.0,
+            0.5,
+            Some(3.0),
+            None,
+            None,
+        );
+        assert!(matches!(params, SignalParams::SynchronizedSweep { .. }));
+        assert!(
+            crate::signal_recorder::prepare_measurement_signal(
+                SignalType::SynchronizedSweep,
+                &params,
+                1.5,
+                48_000,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn synchronized_sweep_generated_frames_match_generator_below_1hz() {
+        // The generator uses the raw start frequency in the Novak
+        // integer-k construction; clamping f1 to >= 1 Hz in the
+        // effective-duration mirror reported 475367 frames for a sweep
+        // that actually generates 1017277 (Wolfram check 7).
+        let params = SignalParams::SynchronizedSweep {
+            start_freq: 0.5,
+            end_freq: 20_000.0,
+            amp: 0.5,
+        };
+        let config =
+            effective_acquisition_config(SignalType::SynchronizedSweep, &params, 2.0, 48_000)
+                .unwrap();
+        let generated = crate::signal_recorder::generate_signal(
+            SignalType::SynchronizedSweep,
+            &params,
+            2.0,
+            48_000,
+        )
+        .unwrap();
+        assert_eq!(generated.len(), 1_017_277);
+        assert_eq!(config.generated_frames, generated.len());
+    }
+
+    #[test]
     #[expect(
         clippy::too_many_lines,
         reason = "This end-to-end fixture keeps setup, execution, and artifact assertions together."
@@ -1983,6 +2140,7 @@ mod tests {
             spectrogram_db: None,
             quality,
             stimulus_config: None,
+            ..Default::default()
         };
         let make_take =
             |channel_index, channel_name: &str, mic_index, mic_position_index, quality| {
@@ -2451,6 +2609,7 @@ mod tests {
             spectrogram_db: None,
             quality: Some(q),
             stimulus_config: None,
+            ..Default::default()
         };
         let warned = mk(warn);
         let clean_res = mk(clean);
@@ -2503,6 +2662,7 @@ mod tests {
             spectrogram_db: None,
             quality: Some(clean_q),
             stimulus_config: None,
+            ..Default::default()
         });
 
         let mut bad = ChannelRecording::new(1, "FR (Pos 2)".to_string());
@@ -2528,6 +2688,7 @@ mod tests {
             spectrogram_db: None,
             quality: Some(bad_q),
             stimulus_config: None,
+            ..Default::default()
         });
 
         // Channels without a result yet are not listed.
@@ -2573,6 +2734,7 @@ mod tests {
             spectrogram_db: None,
             quality: Some(quality_summary(true, &[], None)),
             stimulus_config: None,
+            ..Default::default()
         });
 
         assert_eq!(
@@ -2619,6 +2781,7 @@ mod tests {
                 spectrogram_db: None,
                 quality: Some(q),
                 stimulus_config: None,
+                ..Default::default()
             });
             ch
         };

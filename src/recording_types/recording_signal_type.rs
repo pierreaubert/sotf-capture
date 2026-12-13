@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecordingSignalType {
     Sweep,
+    SynchronizedSweep,
     WhiteNoise,
     PinkNoise,
     Mls,
@@ -17,6 +18,7 @@ impl RecordingSignalType {
     pub fn as_str(&self) -> &'static str {
         match self {
             RecordingSignalType::Sweep => "Sweep",
+            RecordingSignalType::SynchronizedSweep => "Synchronized Sweep",
             RecordingSignalType::WhiteNoise => "White Noise",
             RecordingSignalType::PinkNoise => "Pink Noise",
             RecordingSignalType::Mls => "MLS",
@@ -32,6 +34,7 @@ impl RecordingSignalType {
     pub fn all() -> &'static [RecordingSignalType] {
         &[
             RecordingSignalType::Sweep,
+            RecordingSignalType::SynchronizedSweep,
             RecordingSignalType::WhiteNoise,
             RecordingSignalType::PinkNoise,
             RecordingSignalType::Mls,

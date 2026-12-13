@@ -608,8 +608,8 @@ fn record_with<R: SessionResult>(
         if bytes.len() > 1_048_576 {
             return Err(format!("calibration for {} exceeds 1 MiB", mic.id));
         }
-        let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("txt");
-        if !matches!(extension, "txt" | "csv" | "TXT" | "CSV") {
+        let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+        if !extension.eq_ignore_ascii_case("txt") && !extension.eq_ignore_ascii_case("csv") {
             return Err(format!(
                 "calibration for {} must be a .txt or .csv curve",
                 mic.id

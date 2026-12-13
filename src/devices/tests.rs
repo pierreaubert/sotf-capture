@@ -206,6 +206,21 @@ fn test_is_asio_device() {
 }
 
 #[test]
+fn asio_check_tolerates_unicode_identifiers() {
+    // "ééé" is 6 bytes with char boundaries at 0, 2, 4, 6; slicing at
+    // byte 5 (the ASIO prefix length) panicked instead of returning false.
+    assert!(!is_asio_device("ééé"));
+    assert_eq!(strip_asio_prefix("ééé"), "ééé");
+    assert!(is_asio_device("ASIO:X"));
+}
+
+#[test]
+fn u32_probe_silence_is_the_unsigned_midpoint() {
+    // Unsigned PCM silence is 2^31; filling 0 plays -1.0 full-scale DC.
+    assert_eq!(super::is::probe_silence_u32(), 2_147_483_648);
+}
+
+#[test]
 fn test_is_asio_device_case_insensitive() {
     assert!(is_asio_device("asio:Focusrite"));
     assert!(is_asio_device("Asio:Focusrite"));
@@ -269,6 +284,92 @@ fn merge_linux_device_groups_rejects_empty_group() {
     let result = merge_linux_device_groups(&key_order, groups);
     assert!(result.is_err());
     assert!(result.unwrap_err().contains("empty group"));
+}
+
+#[cfg(target_os = "linux")]
+fn make_device_with(
+    name: &str,
+    device_id: Option<&str>,
+    channels: u16,
+    is_default: bool,
+) -> AudioDevice {
+    let mut device = make_device(name);
+    device.device_id = device_id.map(str::to_string);
+    device.is_default = is_default;
+    device.default_config = Some(super::types::AudioConfig {
+        channels,
+        sample_rate: 48_000,
+        buffer_size: None,
+        sample_format: "f32".to_string(),
+    });
+    device
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hw_channel_override_only_applies_to_conversion_wrappers() {
+    // front: wins the group but cannot channel-convert; advertising the
+    // hw sibling's 8 channels on the stereo-defined front PCM is wrong.
+    let front = make_device_with("Front", Some("alsa:front:CARD=PCH,DEV=0"), 2, false);
+    let hw = make_device_with("HW", Some("alsa:hw:CARD=PCH,DEV=0"), 8, false);
+    let mut groups = std::collections::BTreeMap::new();
+    groups.insert("PCH:0".to_string(), vec![front, hw]);
+    let merged = merge_linux_device_groups(&["PCH:0".to_string()], groups).unwrap();
+    assert_eq!(merged[0].default_config.as_ref().unwrap().channels, 2);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn representative_selection_is_lexicographic_by_role() {
+    // Additive scoring let a wide default sysdefault (rank 4: 400+50+64)
+    // beat a narrow plughw (rank 5: 500+0+2); role must dominate.
+    let plughw = make_device_with("Plug", Some("alsa:plughw:CARD=PCH,DEV=0"), 2, false);
+    let sysdefault = make_device_with("Sys", Some("alsa:sysdefault:CARD=PCH,DEV=0"), 64, true);
+    let mut groups = std::collections::BTreeMap::new();
+    groups.insert("PCH:0".to_string(), vec![sysdefault, plughw]);
+    let merged = merge_linux_device_groups(&["PCH:0".to_string()], groups).unwrap();
+    assert_eq!(merged[0].name, "Plug");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_exact_name_resolution_stays_within_one_card() {
+    use super::find::resolve_linux_exact_name;
+    // Two physical cards sharing a display name are ambiguous, even
+    // though both aliases have the same top PCM role.
+    let two_cards = vec![
+        (
+            "alsa:plughw:CARD=A,DEV=0".to_string(),
+            "USB Audio".to_string(),
+        ),
+        (
+            "alsa:plughw:CARD=B,DEV=0".to_string(),
+            "USB Audio".to_string(),
+        ),
+    ];
+    assert_eq!(resolve_linux_exact_name(&two_cards, "USB Audio"), None);
+    // Aliases of one card resolve to the unique best role (plughw).
+    let one_card = vec![
+        ("alsa:hw:CARD=A,DEV=0".to_string(), "USB Audio".to_string()),
+        (
+            "alsa:plughw:CARD=A,DEV=0".to_string(),
+            "USB Audio".to_string(),
+        ),
+    ];
+    assert_eq!(resolve_linux_exact_name(&one_card, "USB Audio"), Some(1));
+    // A role tie within one card (front vs surround51, both rank 3)
+    // must not resolve by enumeration order.
+    let tied = vec![
+        (
+            "alsa:front:CARD=A,DEV=0".to_string(),
+            "USB Audio".to_string(),
+        ),
+        (
+            "alsa:surround51:CARD=A,DEV=0".to_string(),
+            "USB Audio".to_string(),
+        ),
+    ];
+    assert_eq!(resolve_linux_exact_name(&tied, "USB Audio"), None);
 }
 
 #[cfg(target_os = "linux")]

@@ -105,7 +105,7 @@ fn pcm_name_class(pcm: &str) -> Option<DeviceClass> {
 /// cpal device ids render like `alsa:hw:CARD=PCH,DEV=0` (host prefix
 /// plus PCM name), and older persisted ids may be the bare PCM name
 /// (`pipewire`, `hw:0,0`). Returns the PCM name segment, lowercased.
-fn pcm_name_of(device_id: &str) -> String {
+pub(super) fn pcm_name_of(device_id: &str) -> String {
     let mut rest = device_id;
     // cpal renders ids as "<host>:<pcm id>" (e.g. "ALSA:hw:CARD=PCH").
     // Strip exactly that host segment; a bare PCM reference like

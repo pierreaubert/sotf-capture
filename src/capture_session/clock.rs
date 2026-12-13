@@ -7,7 +7,7 @@
 //! timing chirps; they do not certify arbitrary multipath or nonlinear drift.
 
 use super::record::{RawCaptureManifest, RawCaptureTake};
-use math_audio_dsp::capture_resample::{RESAMPLE_PHASES, resample_to_common_clock};
+use math_audio_dsp::capture_resample::{RESAMPLE_PHASES, RESAMPLE_TAPS, resample_to_common_clock};
 use math_audio_dsp::capture_tdoa::{
     ClockSkew, MAX_PLAUSIBLE_SKEW_PPM, TdoaConfig, TdoaEstimate, estimate_chirp_tdoa,
     estimate_clock_skew, post_correction_uncertainty_us,
@@ -278,8 +278,7 @@ pub(crate) fn fit_capture_clock(
             let speed = emitter.sound_speed_m_s;
             let minimum_speed = speed - emitter.sound_speed_uncertainty_m_s;
             if distance.is_finite() && minimum_speed > 0.0 && speed.is_finite() {
-                let emitter_delay_s =
-                    emitter.emitter_delay_calibration_ms.unwrap_or(0.0) / 1000.0;
+                let emitter_delay_s = emitter.emitter_delay_calibration_ms.unwrap_or(0.0) / 1000.0;
                 skew.offset_samples -=
                     (distance / speed + emitter_delay_s) * config.sample_rate_hz * ratio;
                 let geometry_bound = ((mic_uncertainty_mm + emitter.position_uncertainty_mm)
@@ -356,7 +355,10 @@ pub(crate) fn apply_clock_fit(
         reason = "Capture buffer indices are bounded to 16M frames and fit exactly in f64."
     )]
     let out_of_bounds = {
-        const RESAMPLE_HALF_TAPS: f64 = 16.0;
+        // Half the resampler FIR length (129 taps -> 64 per side); a
+        // smaller margin lets the sinc kernel read zero-padded taps at
+        // the window edges instead of refusing the resample.
+        const RESAMPLE_HALF_TAPS: f64 = ((RESAMPLE_TAPS - 1) / 2) as f64;
         let ratio = 1.0 + fit.skew.skew_ppm / 1e6;
         let start_src = fit.skew.offset_samples + fit.sweep_offset as f64 * ratio;
         let end_idx = fit.end_chirp_offset.saturating_sub(1);

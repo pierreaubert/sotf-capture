@@ -1294,3 +1294,34 @@ fn wake_up_honors_cancel_immediately() {
     .unwrap_err();
     assert_eq!(error, "cancelled");
 }
+
+#[test]
+fn mixed_case_calibration_extension_is_accepted() {
+    // The extension whitelist matched only txt/csv/TXT/CSV, so a valid
+    // "cal-0.Txt" curve was rejected before capture.
+    let root = tempfile::tempdir().unwrap();
+    let mut plan: CaptureSessionPlan =
+        serde_json::from_str(include_str!("../../../tests/fixtures/capture-session.json")).unwrap();
+    plan.sweep.duration_secs = 0.05;
+    for (index, mic) in plan.microphones.iter_mut().enumerate() {
+        mic.calibration_file = format!("cal-{index}.Txt").into();
+        std::fs::write(
+            root.path().join(&mic.calibration_file),
+            "20 0\n1000 1\n20000 0\n",
+        )
+        .unwrap();
+    }
+    let session = plan.validate().unwrap();
+    let output = root.path().join("recording");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let manifest = record_with(
+        &session,
+        root.path(),
+        &output,
+        &cancel,
+        |_| {},
+        fake_capture,
+    )
+    .expect("mixed-case .Txt calibration must be accepted");
+    assert_eq!(manifest.status, RawCaptureStatus::RawComplete);
+}

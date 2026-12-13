@@ -378,8 +378,8 @@ fn record_signal(
     use sotf_capture::recording_helpers::{capture_signal_params, summarize_take_quality};
     use sotf_capture::signal_recorder::{
         DEFAULT_MLS_ORDER, SignalParams, SignalType, generate_output_filenames_stereo,
-        parse_channel_list, prepare_measurement_signal,
-        record_and_analyze_with_multi_recorder, write_temp_wav,
+        parse_channel_list, prepare_measurement_signal, record_and_analyze_with_multi_recorder,
+        write_temp_wav,
     };
     use std::str::FromStr;
 
@@ -449,6 +449,11 @@ fn record_signal(
             None,
             None,
         ),
+        SignalType::SynchronizedSweep => SignalParams::SynchronizedSweep {
+            start_freq,
+            end_freq,
+            amp: validated_amp(amp, "--amp")?,
+        },
         SignalType::WhiteNoise | SignalType::PinkNoise | SignalType::MNoise => {
             SignalParams::Noise {
                 amp: validated_amp(amp, "--amp")?,
@@ -471,11 +476,17 @@ fn record_signal(
     // pre-warping the playback sweep, which both clips the DAC and cancels out
     // in Y(f)/X(f)).
     if let Some(ref path) = microphone_compensation {
-        let _ =
-            math_audio_dsp::analysis::MicrophoneCompensation::from_file(std::path::Path::new(path))?;
+        let _ = math_audio_dsp::analysis::MicrophoneCompensation::from_file(std::path::Path::new(
+            path,
+        ))?;
     }
     let prepared_signal = prepare_measurement_signal(signal_type, &params, duration, sample_rate)?;
-    playback.set_stream_width(send_to_channels.iter().max().map(|max| max.saturating_add(1)));
+    playback.set_stream_width(
+        send_to_channels
+            .iter()
+            .max()
+            .map(|max| max.saturating_add(1)),
+    );
 
     for (index, &send_ch) in send_to_channels.iter().enumerate() {
         if cancel
@@ -520,7 +531,7 @@ fn record_signal(
             output_device.as_deref().or(device.as_deref()),
             input_device.as_deref().or(device.as_deref()),
             &mic_calibrations,
-            (signal_type == SignalType::Sweep).then_some((start_freq, end_freq)),
+            sweep_range_for(signal_type, start_freq, end_freq),
             1,
             cancel.clone(),
         )?;
@@ -613,6 +624,35 @@ fn check_device_selectors(
     Ok(())
 }
 
+/// Stream width implied by explicit CLI channel indices: one past the
+/// highest index. Channel 65535 has no representable successor width,
+/// so it is a validation error, not an overflowing `max + 1`.
+fn stream_width(send: &[u16]) -> Result<Option<u16>, String> {
+    match send.iter().max() {
+        Some(max) => max
+            .checked_add(1)
+            .map(Some)
+            .ok_or_else(|| format!("channel index {max} is too large")),
+        None => Ok(None),
+    }
+}
+
+/// Sweep band handed to ESS analysis: both plain and synchronized
+/// sweeps are exponential sweeps whose harmonic separation needs the
+/// band; without it analysis reports no THD.
+fn sweep_range_for(
+    signal_type: sotf_capture::signal_recorder::SignalType,
+    start_freq: f32,
+    end_freq: f32,
+) -> Option<(f32, f32)> {
+    use sotf_capture::signal_recorder::SignalType;
+    matches!(
+        signal_type,
+        SignalType::Sweep | SignalType::SynchronizedSweep
+    )
+    .then_some((start_freq, end_freq))
+}
+
 fn aux_output_dir(output_dir: Option<PathBuf>) -> Result<PathBuf, String> {
     let output_dir = match output_dir {
         Some(dir) => dir,
@@ -668,7 +708,7 @@ fn run_probe(
         &send,
         // CLI channel numbers are explicit stream indices; the layout
         // width they are interpreted against is one past the highest.
-        send.iter().max().map(|max| max + 1),
+        stream_width(&send)?,
         &names,
         sample_rate,
         probe_duration_ms,
@@ -758,7 +798,7 @@ fn run_bass_anchor(
     let cancel = install_ctrlc_cancel_flag("bass-anchor")?;
     let results = run_bass_anchor_with_recording(
         &send,
-        send.iter().max().map(|max| max + 1),
+        stream_width(&send)?,
         &names,
         sample_rate,
         bass_freq_hz,
@@ -1201,6 +1241,28 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_width_rejects_max_channel_index() {
+        assert_eq!(stream_width(&[0, 2]).unwrap(), Some(3));
+        assert_eq!(stream_width(&[]).unwrap(), None);
+        // 65535 + 1 overflows u16 (panic in debug, wrap to 0 in release).
+        assert!(stream_width(&[u16::MAX]).is_err());
+    }
+
+    #[test]
+    fn synchronized_sweep_gets_an_ess_sweep_range() {
+        use sotf_capture::signal_recorder::SignalType;
+        assert_eq!(
+            sweep_range_for(SignalType::SynchronizedSweep, 20.0, 20_000.0),
+            Some((20.0, 20_000.0))
+        );
+        assert_eq!(
+            sweep_range_for(SignalType::Sweep, 20.0, 20_000.0),
+            Some((20.0, 20_000.0))
+        );
+        assert_eq!(sweep_range_for(SignalType::Tone, 20.0, 20_000.0), None);
+    }
 
     #[cfg(feature = "test-util")]
     #[test]

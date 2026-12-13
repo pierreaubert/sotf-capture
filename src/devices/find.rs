@@ -23,9 +23,7 @@ pub(super) fn find_real_output_device(host: &cpal::Host) -> Option<Device> {
     // Find the first real hardware device
     let devices = host.output_devices().ok()?;
     for dev in devices {
-        let dev_name = dev
-            .description()
-            .map_or_default(|d| d.name().to_string());
+        let dev_name = dev.description().map_or_default(|d| d.name().to_string());
         if !is_null_device(&dev_name) && !dev_name.is_empty() {
             log::info!("[AUDIO] Using fallback output device: '{dev_name}'");
             return Some(dev);
@@ -34,6 +32,56 @@ pub(super) fn find_real_output_device(host: &cpal::Host) -> Option<Device> {
 
     log::warn!("[AUDIO] No real output device found, using null sink as last resort");
     Some(default)
+}
+
+/// Resolve an exact display-name match among Linux ALSA PCM aliases.
+///
+/// `deduplicate_linux_devices` collapses multiple PCM aliases (hw:,
+/// plughw:, front:, ...) of one physical card under one display name, so
+/// an exact name can match several raw devices. Resolution is only
+/// sound within a single card (same `CARD=` token) and with a unique
+/// best PCM role; two physical cards sharing a display name, or a role
+/// tie within one card, stay ambiguous (`None`) instead of depending on
+/// enumeration order.
+#[cfg(target_os = "linux")]
+pub(super) fn resolve_linux_exact_name(
+    device_info: &[(String, String)],
+    identifier: &str,
+) -> Option<usize> {
+    fn card_key(id: &str) -> &str {
+        id.split("CARD=")
+            .nth(1)
+            .map_or(id, |rest| rest.split(',').next().unwrap_or(rest))
+    }
+    let exact: Vec<usize> = device_info
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, name))| name.eq_ignore_ascii_case(identifier))
+        .map(|(index, _)| index)
+        .collect();
+    if exact.len() < 2 {
+        return None;
+    }
+    let first_key = card_key(&device_info[exact[0]].0);
+    if exact
+        .iter()
+        .any(|&index| card_key(&device_info[index].0) != first_key)
+    {
+        return None;
+    }
+    let rank = |index: usize| {
+        let (id, name) = &device_info[index];
+        let key = if id.is_empty() {
+            name.as_str()
+        } else {
+            id.as_str()
+        };
+        super::classify::pcm_role_rank(key)
+    };
+    let best_rank = exact.iter().map(|&index| rank(index)).max()?;
+    let mut winners = exact.iter().filter(|&&index| rank(index) == best_rank);
+    let winner = *winners.next()?;
+    winners.next().is_none().then_some(winner)
 }
 
 /// Find a device by exact ID or unique complete name.
@@ -82,27 +130,7 @@ pub fn find_device(
 
     let matched = match_device_priority(&device_info, identifier);
     #[cfg(target_os = "linux")]
-    let matched = matched.or_else(|| {
-        // On Linux ALSA, deduplicate_linux_devices collapses multiple PCM
-        // aliases (hw:, plughw:, front:, ...) of one physical card under one
-        // display name. Resolve an exact display-name match via pcm_role_rank
-        // so selecting any deduplicated card name succeeds consistently.
-        let exact_name_indices: Vec<usize> = device_info
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, name))| name.eq_ignore_ascii_case(identifier))
-            .map(|(i, _)| i)
-            .collect();
-        if exact_name_indices.len() >= 2 {
-            exact_name_indices.into_iter().max_by_key(|&i| {
-                let (id, name) = &device_info[i];
-                let key = if id.is_empty() { name.as_str() } else { id.as_str() };
-                super::classify::pcm_role_rank(key)
-            })
-        } else {
-            None
-        }
-    });
+    let matched = matched.or_else(|| resolve_linux_exact_name(&device_info, identifier));
     #[cfg(target_os = "windows")]
     let matched = matched.or_else(|| {
         if is_asio {

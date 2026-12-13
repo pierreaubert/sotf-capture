@@ -326,6 +326,34 @@ fn run_bass_anchor_core(
     ))
 }
 
+/// Stable analysis window of an SPL calibration tone: skip 200 ms of
+/// attack at `offset` and 200 ms of release at the tone end.
+///
+/// Any non-empty remainder is usable; requiring the remainder itself to
+/// exceed one skirt (the old `end <= start + skirt` gate) silently raised
+/// the minimum tone duration from the documented 0.4 s to 0.6 s and
+/// rejected every validated duration in (0.3, 0.6] s.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "A positive fixed skirt rounds to whole frames."
+)]
+pub(super) fn spl_stable_window(
+    offset: usize,
+    signal_samples: usize,
+    recorded_len: usize,
+    input_sr: u32,
+) -> Option<(usize, usize)> {
+    let skirt = (0.2 * input_sr as f32) as usize;
+    let start = offset.saturating_add(skirt);
+    let end = offset
+        .saturating_add(signal_samples)
+        .saturating_sub(skirt)
+        .min(recorded_len);
+    (end > start).then_some((start, end))
+}
+
 /// Play a single-frequency sine wave through `output_channel` while
 /// recording the mic. Returns the mic peak / RMS sample level over
 /// the stable portion of the tone (skipping the first 200 ms of
@@ -413,21 +441,20 @@ pub fn run_spl_calibration(
     )?;
 
     // Slice the mic recording to the stable portion of the tone.
-    // `analysis_offsets[0]` is the first sample of the tone at the
-    // mic's rate; skip an additional 200 ms to let any DAC+mic
-    // transient die and stop 200 ms before the tone ends.
-    let skirt = (0.2 * capture.input_sr as f32) as usize;
-    let start = capture.analysis_offsets[0] + skirt;
-    let end = (capture.analysis_offsets[0] + capture.analysis_signal_samples)
-        .saturating_sub(skirt)
-        .min(capture.recorded.len());
-    if end <= start + skirt {
+    let Some((start, end)) = spl_stable_window(
+        capture.analysis_offsets[0],
+        capture.analysis_signal_samples,
+        capture.recorded.len(),
+        capture.input_sr,
+    ) else {
         return Err(format!(
             "[run_spl_calibration] capture too short for stable-window analysis \
-             (start={start}, end={end}, recording={})",
+             (offset={}, signal_samples={}, recording={})",
+            capture.analysis_offsets[0],
+            capture.analysis_signal_samples,
             capture.recorded.len()
         ));
-    }
+    };
     let stable = &capture.recorded[start..end];
 
     let peak = stable.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);

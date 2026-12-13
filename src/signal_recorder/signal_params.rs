@@ -51,20 +51,29 @@ pub fn validate_signal_params(
     duration: f32,
     sample_rate: u32,
 ) -> Result<(), String> {
-    if signal_type != SignalType::Mls && duration <= 0.0 {
+    if sample_rate == 0 {
+        return Err("Sample rate must be positive".to_string());
+    }
+    // Finiteness is checked explicitly everywhere below: every ordered
+    // comparison against NaN is false, so `x <= 0.0 || x >= nyquist`
+    // style range checks silently accept NaN, and an infinite duration
+    // saturates to usize::MAX frames downstream.
+    if signal_type != SignalType::Mls && !(duration.is_finite() && duration > 0.0) {
         return Err("Duration must be positive".to_string());
     }
 
     let nyquist = sample_rate as f32 / 2.0;
+    let freq_ok = |freq: &f32| freq.is_finite() && *freq > 0.0 && *freq < nyquist;
+    let amp_ok = |amp: &f32| amp.is_finite() && *amp > 0.0 && *amp <= 1.0;
 
     match (signal_type, params) {
         (SignalType::Tone, SignalParams::Tone { freq, amp }) => {
-            if *freq <= 0.0 || *freq >= nyquist {
+            if !freq_ok(freq) {
                 return Err(format!(
                     "Tone frequency {freq} Hz must be in range (0, {nyquist} Hz)"
                 ));
             }
-            if *amp <= 0.0 || *amp > 1.0 {
+            if !amp_ok(amp) {
                 return Err(format!("Amplitude {amp} must be in range (0, 1]"));
             }
         }
@@ -77,37 +86,42 @@ pub fn validate_signal_params(
                 amp2,
             },
         ) => {
-            if *freq1 <= 0.0 || *freq1 >= nyquist {
+            if !freq_ok(freq1) {
                 return Err(format!(
                     "First frequency {freq1} Hz must be in range (0, {nyquist} Hz)"
                 ));
             }
-            if *freq2 <= 0.0 || *freq2 >= nyquist {
+            if !freq_ok(freq2) {
                 return Err(format!(
                     "Second frequency {freq2} Hz must be in range (0, {nyquist} Hz)"
                 ));
             }
-            if *amp1 <= 0.0 || *amp1 > 1.0 {
+            if !amp_ok(amp1) {
                 return Err(format!("First amplitude {amp1} must be in range (0, 1]"));
             }
-            if *amp2 <= 0.0 || *amp2 > 1.0 {
+            if !amp_ok(amp2) {
                 return Err(format!("Second amplitude {amp2} must be in range (0, 1]"));
             }
         }
         (
-            SignalType::Sweep,
+            SignalType::Sweep | SignalType::SynchronizedSweep,
             SignalParams::Sweep {
+                start_freq,
+                end_freq,
+                amp,
+            }
+            | SignalParams::SynchronizedSweep {
                 start_freq,
                 end_freq,
                 amp,
             },
         ) => {
-            if *start_freq <= 0.0 || *start_freq >= nyquist {
+            if !freq_ok(start_freq) {
                 return Err(format!(
                     "Start frequency {start_freq} Hz must be in range (0, {nyquist} Hz)"
                 ));
             }
-            if *end_freq <= 0.0 || *end_freq >= nyquist {
+            if !freq_ok(end_freq) {
                 return Err(format!(
                     "End frequency {end_freq} Hz must be in range (0, {nyquist} Hz)"
                 ));
@@ -117,7 +131,7 @@ pub fn validate_signal_params(
                     "Start frequency {start_freq} Hz must be less than end frequency {end_freq} Hz"
                 ));
             }
-            if *amp <= 0.0 || *amp > 1.0 {
+            if !amp_ok(amp) {
                 return Err(format!("Amplitude {amp} must be in range (0, 1]"));
             }
         }
@@ -127,22 +141,22 @@ pub fn validate_signal_params(
                 start_freq,
                 end_freq,
                 amp,
-                ..
+                bass_octave_duration_s,
+                pre_silence_s,
+                post_silence_s,
             },
         ) => {
             // Mirror the `Sweep` arm: the octave-scaled variant is the
             // UI-default sweep, so it must not skip Nyquist / ordering /
             // amplitude validation (the math-dsp generator does not clamp
-            // to Nyquist either).
-            if sample_rate == 0 {
-                return Err("Sample rate must be positive".to_string());
-            }
-            if *start_freq <= 0.0 || *start_freq >= nyquist {
+            // to Nyquist either). The octave timing fields size the
+            // generated buffers, so they need the same finiteness checks.
+            if !freq_ok(start_freq) {
                 return Err(format!(
                     "Start frequency {start_freq} Hz must be in range (0, {nyquist} Hz)"
                 ));
             }
-            if *end_freq <= 0.0 || *end_freq >= nyquist {
+            if !freq_ok(end_freq) {
                 return Err(format!(
                     "End frequency {end_freq} Hz must be in range (0, {nyquist} Hz)"
                 ));
@@ -152,12 +166,27 @@ pub fn validate_signal_params(
                     "Start frequency {start_freq} Hz must be less than end frequency {end_freq} Hz"
                 ));
             }
-            if *amp <= 0.0 || *amp > 1.0 {
+            if !amp_ok(amp) {
                 return Err(format!("Amplitude {amp} must be in range (0, 1]"));
+            }
+            if !(bass_octave_duration_s.is_finite() && *bass_octave_duration_s > 0.0) {
+                return Err(format!(
+                    "Bass octave duration {bass_octave_duration_s} s must be positive and finite"
+                ));
+            }
+            if !(pre_silence_s.is_finite() && *pre_silence_s >= 0.0) {
+                return Err(format!(
+                    "Pre-silence {pre_silence_s} s must be non-negative and finite"
+                ));
+            }
+            if !(post_silence_s.is_finite() && *post_silence_s >= 0.0) {
+                return Err(format!(
+                    "Post-silence {post_silence_s} s must be non-negative and finite"
+                ));
             }
         }
         (_, SignalParams::Noise { amp }) | (SignalType::Dirac, SignalParams::Dirac { amp })
-            if *amp <= 0.0 || *amp > 1.0 =>
+            if !amp_ok(amp) =>
         {
             return Err(format!("Amplitude {amp} must be in range (0, 1]"));
         }
@@ -165,7 +194,7 @@ pub fn validate_signal_params(
             if !(2..=24).contains(order) {
                 return Err(format!("MLS order {order} must be in range [2, 24]"));
             }
-            if *amp <= 0.0 || *amp > 1.0 {
+            if !amp_ok(amp) {
                 return Err(format!("Amplitude {amp} must be in range (0, 1]"));
             }
         }

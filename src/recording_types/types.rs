@@ -96,7 +96,7 @@ pub struct MicrophonePresetsConfig {
 }
 
 /// Result of a single channel recording
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RecordingResult {
     pub channel: usize,
     /// Sample rate of this take, independent of current device settings.
@@ -115,6 +115,12 @@ pub struct RecordingResult {
     #[serde(default, with = "sparse_series")]
     pub thd_percent: Option<Vec<f32>>,
     pub harmonic_distortion_db: Option<Vec<Vec<f32>>>,
+    /// Per-bin THD level in dB relative to fundamental (`10 log10(sum_k |Hk|^2 / |H1|^2)` over the available harmonic curves, §5.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thd_db: Option<Vec<f64>>,
+    /// Optional two-level compression probe delta in dB (`(L_85 - L_75) - 10.0 <= 0`, §5.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression_db: Option<Vec<f64>>,
     #[serde(default, with = "sparse_series")]
     pub excess_group_delay_ms: Option<Vec<f32>>,
     #[serde(default, with = "sparse_series")]
@@ -206,5 +212,98 @@ impl RecordingResult {
             return None;
         }
         Some((times, impulse))
+    }
+
+    /// Compute `L_THD(f) = 10 log10(sum_k |Hk(f)|^2 / |H1(f)|^2)` in dB
+    /// from Farina harmonic distortion curves or fallback `thd_percent`
+    /// (§5.5).
+    ///
+    /// The curves in `harmonic_distortion_db` are ABSOLUTE levels
+    /// (`20 log10 |Hk|`, as produced by math-dsp `compute_thd_from_ir`),
+    /// so each bin must be divided by the fundamental power from
+    /// `magnitude_db`; treating them as already-relative understates THD
+    /// by exactly the fundamental level. Every available harmonic curve
+    /// is summed, matching the producer's `thd_percent` definition
+    /// (H2..H5), so both paths report the same metric.
+    #[must_use]
+    pub fn compute_thd_db_series(
+        magnitude_db: &[f32],
+        thd_percent: Option<&[f32]>,
+        harmonic_distortion_db: Option<&[Vec<f32>]>,
+    ) -> Option<Vec<f64>> {
+        if let Some(harmonics) = harmonic_distortion_db
+            && !harmonics.is_empty()
+            && !harmonics[0].is_empty()
+            && harmonics[0].len() == magnitude_db.len()
+            && harmonics
+                .iter()
+                .all(|curve| curve.len() == harmonics[0].len())
+        {
+            let out: Vec<f64> = (0..harmonics[0].len())
+                .map(|bin| {
+                    let fundamental_db = magnitude_db[bin];
+                    if !fundamental_db.is_finite() {
+                        return -120.0;
+                    }
+                    let harmonic_power: f64 = harmonics
+                        .iter()
+                        .map(|curve| {
+                            let level_db = curve[bin];
+                            if level_db.is_finite() {
+                                10.0_f64.powf(f64::from(level_db) / 10.0)
+                            } else {
+                                0.0
+                            }
+                        })
+                        .sum();
+                    let fundamental_power = 10.0_f64.powf(f64::from(fundamental_db) / 10.0);
+                    10.0 * (harmonic_power / fundamental_power).max(1e-12).log10()
+                })
+                .collect();
+            return Some(out);
+        }
+        let pct = thd_percent?;
+        if pct.is_empty() || pct.iter().all(|v| !v.is_finite()) {
+            return None;
+        }
+        Some(
+            pct.iter()
+                .map(|&v| {
+                    if v.is_finite() && v >= 0.0 {
+                        20.0 * (f64::from(v) / 100.0).max(1e-6).log10()
+                    } else {
+                        -120.0
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// Compute two-level large-signal compression probe delta in dB (§5.5):
+    /// `Δ_comp(f) = min(0, (L_high(f) - L_low(f)) - nominal_step_db) <= 0`.
+    #[must_use]
+    pub fn compute_two_level_compression_db(
+        low_level_spl_db: &[f32],
+        high_level_spl_db: &[f32],
+        nominal_step_db: f64,
+    ) -> Option<Vec<f64>> {
+        if low_level_spl_db.is_empty() || low_level_spl_db.len() != high_level_spl_db.len() {
+            return None;
+        }
+        Some(
+            low_level_spl_db
+                .iter()
+                .zip(high_level_spl_db.iter())
+                .map(|(&l_lo, &l_hi)| {
+                    if l_lo.is_finite() && l_hi.is_finite() {
+                        ((f64::from(l_hi) - f64::from(l_lo)) - nominal_step_db).min(0.0)
+                    } else {
+                        // 0.0 dB is a valid result ("no compression"), so a
+                        // missing bin must stay NaN, not masquerade as it.
+                        f64::NAN
+                    }
+                })
+                .collect(),
+        )
     }
 }

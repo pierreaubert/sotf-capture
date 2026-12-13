@@ -111,7 +111,10 @@ impl SplCalibrationCaptureState {
         // Use RMS * sqrt(2) as the noise-resistant sine-peak anchor so
         // `spl_offset_db` matches `SplCalibration::dbspl_for_peak_level`
         // (0 dBFS peak convention) without a +3.01 dB crest-factor bias.
-        let tone_peak = (er.rms_sample_level * std::f32::consts::SQRT_2).clamp(f32::EPSILON, 1.0);
+        // No clamp: validate() already guarantees a finite positive RMS,
+        // and clamping silently rewrites the offset at both tails (an
+        // EPSILON floor turned a 251.99 dB offset into 213.47 dB).
+        let tone_peak = er.rms_sample_level * std::f32::consts::SQRT_2;
         let spl_offset_db = reported - 20.0 * tone_peak.log10();
         if !spl_offset_db.is_finite() {
             return None;
@@ -187,7 +190,8 @@ mod tests {
         // would produce at this mic gain: 68 − 20·log10(0.0141·√2) ≈ 102 dB.
         assert!((anchor.spl_offset_db - 102.0).abs() < 0.1);
         // Round-trip: the captured tone's peak level reads back as ~68 dB SPL.
-        let tone_spl = 20.0 * (0.0141_f32 * std::f32::consts::SQRT_2).log10() + anchor.spl_offset_db;
+        let tone_spl =
+            20.0 * (0.0141_f32 * std::f32::consts::SQRT_2).log10() + anchor.spl_offset_db;
         assert!((tone_spl - 68.0).abs() < 1e-3);
         assert!((20.0 * 0.02_f32.log10() + anchor.spl_offset_db - 68.0).abs() < 0.05);
     }
@@ -254,5 +258,24 @@ mod tests {
             state.status = SplCalibrationCaptureStatus::Complete;
             assert!(state.to_spl_calibration().is_none());
         }
+    }
+
+    #[test]
+    fn spl_offset_follows_formula_without_clamp_tails() {
+        // offset = reported - 20*log10(rms*sqrt(2)) with no clamp
+        // (Wolfram check 4). The old EPSILON clamp read 213.47 dB here.
+        let mut state = SplCalibrationCaptureState::default();
+        state.apply_engine_result(SplCalibrationResult {
+            peak_sample_level: 2e-9,
+            rms_sample_level: 1e-9,
+            ..captured()
+        });
+        state.reported_db_spl = Some(75.0);
+        let anchor = state.to_spl_calibration().unwrap();
+        assert!(
+            (anchor.spl_offset_db - 251.99).abs() < 0.01,
+            "got {}",
+            anchor.spl_offset_db
+        );
     }
 }

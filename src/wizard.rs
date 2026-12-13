@@ -417,6 +417,9 @@ impl RecordingScreenModel {
 
         let mut hasher = DefaultHasher::new();
         self.capture_input_hash().hash(&mut hasher);
+        // Speaker names are part of the saved recording configuration
+        // (build_recording_configuration), so edits must move the identity.
+        self.channel_speakers.hash(&mut hasher);
         self.safe_save_name().hash(&mut hasher);
         self.setup_description.hash(&mut hasher);
         self.recording_directory.hash(&mut hasher);
@@ -844,7 +847,10 @@ impl RecordingScreenModel {
         &self,
         recording_directory: Option<&str>,
     ) -> roomeq_model::RecordingConfiguration {
-        let is_sweep = self.signal_type == RecordingSignalType::Sweep;
+        let is_sweep = matches!(
+            self.signal_type,
+            RecordingSignalType::Sweep | RecordingSignalType::SynchronizedSweep
+        );
         roomeq_model::RecordingConfiguration {
             // This capture flow does not emit a verified handoff sidecar.
             capture_handoff_file: None,
@@ -900,8 +906,10 @@ impl RecordingScreenModel {
                 self.probe_capture.status,
                 crate::recording_types::ProbeCaptureStatus::Complete
             ) {
-                self.probe_capture.results.as_ref().map(|r| {
-                    roomeq_model::ProbeResultsLegacy {
+                self.probe_capture
+                    .results
+                    .as_ref()
+                    .map(|r| roomeq_model::ProbeResultsLegacy {
                         channels: r
                             .channels
                             .iter()
@@ -915,8 +923,7 @@ impl RecordingScreenModel {
                             .collect(),
                         sample_rate: r.sample_rate,
                         alignment_delays_ms: r.alignment_delays_ms.clone(),
-                    }
-                })
+                    })
             } else {
                 None
             },
@@ -1254,6 +1261,14 @@ mod tests {
         model.room_depth_input = 5.0;
         model.room_height_input = 2.5;
         assert_ne!(described, model.save_input_snapshot());
+        // Speaker names are written by Save (channel_speakers in the
+        // recording configuration), so they belong in the identity too.
+        let sized = model.save_input_snapshot();
+        model.sync_channel_speakers_length();
+        if let Some(speaker) = model.channel_speakers.first_mut() {
+            *speaker = "KEF LS50".into();
+        }
+        assert_ne!(sized, model.save_input_snapshot());
     }
 
     #[test]
@@ -1558,6 +1573,7 @@ mod tests {
                 rejected_count: 0,
             }),
             stimulus_config: None,
+            ..Default::default()
         });
         ch
     }

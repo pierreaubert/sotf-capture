@@ -1,6 +1,6 @@
-#[cfg(target_os = "linux")]
-use super::classify::pcm_role_rank;
 use super::classify::{DeviceClass, classify_device};
+#[cfg(target_os = "linux")]
+use super::classify::{pcm_name_of, pcm_role_rank};
 use super::misc::format_to_string;
 use cpal::traits::DeviceTrait;
 use serde::{Deserialize, Serialize};
@@ -382,8 +382,14 @@ pub(crate) fn merge_linux_device_groups(
                     .default_config
                     .as_ref()
                     .map_or(0, |c| u32::from(c.channels));
-                let is_default = if d.is_default { 50u32 } else { 0 };
-                pcm_role_rank(d.device_id.as_deref().unwrap_or(&d.name)) * 100 + is_default + ch
+                // Lexicographic: role first, then cpal default, then
+                // widest own config. An additive score let a wide
+                // default of a lower role tier outvote the role.
+                (
+                    pcm_role_rank(d.device_id.as_deref().unwrap_or(&d.name)),
+                    d.is_default,
+                    ch,
+                )
             })
             .map_or(0, |(i, _)| i);
 
@@ -396,12 +402,22 @@ pub(crate) fn merge_linux_device_groups(
         let hw_channels = group
             .iter()
             .filter(|d| {
-                let id = d.device_id.as_deref().unwrap_or(&d.name).to_ascii_lowercase();
+                let id = d
+                    .device_id
+                    .as_deref()
+                    .unwrap_or(&d.name)
+                    .to_ascii_lowercase();
                 id.starts_with("alsa:hw:") || id.starts_with("hw:")
             })
             .filter_map(|d| d.default_config.as_ref().map(|c| c.channels))
             .max();
-        if let (Some(hw_ch), Some(cfg)) = (hw_channels, merged.default_config.as_mut())
+        // Only a software conversion wrapper can actually open wider
+        // than its own probed default; stamping the hw width onto a
+        // fixed-layout PCM (front:, surround51:, ...) advertises a
+        // channel count that PCM cannot open.
+        let representative_pcm = pcm_name_of(merged.device_id.as_deref().unwrap_or(&merged.name));
+        if matches!(representative_pcm.as_str(), "plughw" | "plug")
+            && let (Some(hw_ch), Some(cfg)) = (hw_channels, merged.default_config.as_mut())
             && hw_ch > cfg.channels
         {
             cfg.channels = hw_ch;

@@ -4,8 +4,8 @@ use super::signal_params::validate_signal_params;
 use super::signal_type::SignalType;
 use super::types::SignalParams;
 use math_audio_dsp::signals::{
-    gen_dirac, gen_log_sweep, gen_m_noise, gen_mls, gen_pink_noise, gen_stipa_signal, gen_tone,
-    gen_two_tone, gen_white_noise,
+    gen_dirac, gen_log_sweep, gen_m_noise, gen_mls, gen_pink_noise, gen_stipa_signal,
+    gen_synchronized_log_sweep, gen_tone, gen_two_tone, gen_white_noise,
 };
 use std::path::PathBuf;
 
@@ -68,6 +68,22 @@ pub fn generate_signal(
                 amp,
             },
         ) => gen_log_sweep(*start_freq, *end_freq, *amp, sample_rate, duration),
+        (
+            SignalType::SynchronizedSweep | SignalType::Sweep,
+            SignalParams::SynchronizedSweep {
+                start_freq,
+                end_freq,
+                amp,
+            },
+        )
+        | (
+            SignalType::SynchronizedSweep,
+            SignalParams::Sweep {
+                start_freq,
+                end_freq,
+                amp,
+            },
+        ) => gen_synchronized_log_sweep(*start_freq, *end_freq, *amp, sample_rate, duration),
         // OctaveSweep is self-timed: the `duration` argument is ignored because
         // the total length is determined by the octave budget and silence windows.
         (
@@ -114,6 +130,15 @@ pub fn generate_signal(
         }
     };
 
+    // A zero sample rate or a sub-sample duration generates zero frames;
+    // returning Ok here would hand callers an empty or padding-only
+    // stimulus that looks like a successful silent measurement.
+    if signal.is_empty() {
+        return Err(format!(
+            "Signal generation produced no samples for {signal_type:?} \
+             (duration {duration} s at {sample_rate} Hz)"
+        ));
+    }
     Ok(signal)
 }
 

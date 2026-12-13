@@ -1569,7 +1569,13 @@ fn relative_cells(
                 arrivals
                     .get(index)
                     .and_then(|arrival| arrival.ok())
-                    .map(|arrival| (mic.id.clone(), report.takes[*index].raw.device_id.as_str(), arrival))
+                    .map(|arrival| {
+                        (
+                            mic.id.clone(),
+                            report.takes[*index].raw.device_id.as_str(),
+                            arrival,
+                        )
+                    })
             })
     });
     let mut cells = Vec::new();
@@ -1808,8 +1814,14 @@ fn combine_mic_cells(microphone_id: &str, cells: &[&RangeCell]) -> RangeCell {
         tdoa_sigma_samples,
         band: most_common(cells.iter().filter_map(|cell| cell.band.clone())),
         confidence_db,
-        reason: most_common(cells.iter().filter_map(|cell| cell.reason.as_deref()))
-            .map(str::to_string),
+        // Reason explains a refused or relative-only cell; a ranged
+        // combined cell must not inherit a minority repeat's refusal
+        // token just because ranged repeats carry no reason to vote.
+        reason: if distance_m.is_some() {
+            None
+        } else {
+            most_common(cells.iter().filter_map(|cell| cell.reason.as_deref())).map(str::to_string)
+        },
     }
 }
 
@@ -4384,6 +4396,26 @@ mod tests {
         // Median estimator sigma widened by half the 0.5 m spread.
         let sigma = cell.sigma_m.unwrap_or(f64::NAN);
         assert!((sigma - 0.250_002).abs() < 1.0e-6, "sigma {sigma}");
+    }
+
+    #[test]
+    fn combine_ranged_cell_drops_refusal_reason() {
+        // Two ranged repeats plus one refused repeat: the combined cell
+        // is ranged, so it must not carry the refusal token (reason is
+        // documented as explaining a refused or relative-only cell).
+        let microphones = vec![("mic-0", [0.0, 0.0, 0.0])];
+        let plan = position_plan(&microphones, None);
+        let mut refused = position_row("left", vec![("mic-0", None)]);
+        refused.cells[0].reason = Some("clock_outlier".into());
+        let rows = vec![
+            position_row("left", vec![("mic-0", Some((2.0, 0.001)))]),
+            position_row("left", vec![("mic-0", Some((2.1, 0.001)))]),
+            refused,
+        ];
+        let combined = combine_repeat_rows(&plan, &plan.sources[0], &rows);
+        let cell = &combined.cells[0];
+        assert!(cell.distance_m.is_some());
+        assert_eq!(cell.reason, None);
     }
 
     #[test]

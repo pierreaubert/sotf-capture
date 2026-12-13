@@ -3281,3 +3281,224 @@ fn fireface_sweep_lock_local_regression() {
     assert_eq!(repeat.result.estimated_lag_samples, 0);
     assert_eq!(repeat.accepted_count, 3);
 }
+
+// --- Bug-fix regressions (audit 2026-12-13; math oracles in
+// scripts/wolfram_bugfix_checks.wls) ---
+
+fn lag_at(lag_samples: isize) -> LagEstimate {
+    LagEstimate {
+        lag_samples,
+        normalized_peak: 0.9,
+        peak_to_sidelobe_db: 20.0,
+        confidence: 0.9,
+    }
+}
+
+#[test]
+fn refine_fractional_lag_ignores_pre_silence_window() {
+    // Reference aligned at lag 5000, followed by 96000 samples (2 s) of
+    // pre-silence, then a 12 kHz sine. The old search window started at the
+    // lag, saw only silence, tied at 0.0 for every shift, and max_by
+    // returned the last shift (+2), which nulls 12 kHz in the average
+    // (|cos(pi f D / sr)| = 0 for f=12000, D=2, sr=48000; Wolfram check 1).
+    let lag = 5000_usize;
+    let mut take = vec![0.0_f32; 300_000];
+    for i in 0..100_000_usize {
+        take[lag + 96_000 + i] =
+            (2.0 * std::f32::consts::PI * 12_000.0 * i as f32 / 48_000.0).sin() * 0.5;
+    }
+    let delta = super::record::refine_fractional_lag(&take[lag..], &take, lag);
+    assert!(
+        delta.abs() < 0.05,
+        "identical takes must refine to ~0, got {delta}"
+    );
+}
+
+#[test]
+fn average_of_identical_takes_with_pre_silence_is_identity() {
+    let lag = 5000_usize;
+    let mut take = vec![0.0_f32; 300_000];
+    for i in 0..100_000_usize {
+        take[lag + 96_000 + i] =
+            (2.0 * std::f32::consts::PI * 12_000.0 * i as f32 / 48_000.0).sin() * 0.5;
+    }
+    let lags = [lag_at(5000), lag_at(5000)];
+    let out = super::record::average_aligned_takes(&[take.clone(), take], &lags, &[0, 1]).unwrap();
+    // Sine peaks at i=1 (sin(pi/2)=1): aligned index 96001 must stay 0.5.
+    assert!(
+        (out[96_001] - 0.5).abs() < 0.01,
+        "12 kHz peak must survive averaging, got {}",
+        out[96_001]
+    );
+}
+
+#[test]
+fn averaging_rejects_lag_past_take_end() {
+    let takes = [vec![0.1_f32; 10], vec![0.1_f32; 1000]];
+    let lags = [lag_at(20), lag_at(0)];
+    assert!(super::record::average_aligned_takes(&takes, &lags, &[0, 1]).is_err());
+}
+
+#[test]
+fn averaging_supports_negative_lag() {
+    // Take 2 lag is -100: its sample i belongs at aligned position i+100.
+    // (100 is not a multiple of the 48-sample period, so treating the lag
+    // as 0 cannot pass by phase coincidence.)
+    let signal: Vec<f32> = (0..20_000_usize)
+        .map(|i| (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 48_000.0).sin() * 0.5)
+        .collect();
+    let take2: Vec<f32> = signal[100..].to_vec();
+    let lags = [lag_at(0), lag_at(-100)];
+    let out =
+        super::record::average_aligned_takes(&[signal.clone(), take2], &lags, &[0, 1]).unwrap();
+    // 1 kHz at 48 kHz peaks every 48 samples at i=12 (mod 48); past the
+    // 100-sample pad both takes contribute, so peaks stay at full 0.5.
+    assert!(
+        (out[108] - 0.5).abs() < 0.01,
+        "negative-lag take must align coherently, got {}",
+        out[108]
+    );
+}
+
+#[test]
+fn recorded_rms_uses_f64_accumulation() {
+    // Sequential f32 accumulation reads 0.00097833 here (proven by probe);
+    // the true RMS of a constant 0.001 signal is exactly 0.001.
+    let samples = vec![0.001_f32; 16_000_000];
+    assert!((super::record::recorded_rms(&samples) - 0.001).abs() < 1e-6);
+}
+
+#[test]
+fn spl_stable_window_accepts_half_second_tone() {
+    // 0.5 s tone at 48 kHz = 24000 samples; 200 ms skirts = 9600 each side
+    // leave [9600, 14400). The old gate demanded a remainder longer than
+    // one skirt and rejected every duration in (0.3, 0.6] s.
+    assert_eq!(
+        super::run::spl_stable_window(0, 24_000, 100_000, 48_000),
+        Some((9_600, 14_400))
+    );
+    // A 0.35 s tone (16800 samples) leaves nothing between the skirts.
+    assert_eq!(
+        super::run::spl_stable_window(0, 16_800, 100_000, 48_000),
+        None
+    );
+}
+
+#[test]
+fn validate_signal_params_rejects_non_finite_values() {
+    // Every comparison against NaN is false, so range checks written as
+    // `x <= 0 || x >= nyquist` wave NaN through; +inf duration saturates
+    // to usize::MAX frames downstream and panics on allocation.
+    assert!(
+        validate_signal_params(
+            SignalType::Tone,
+            &SignalParams::Tone {
+                freq: f32::NAN,
+                amp: 0.5
+            },
+            1.0,
+            48000
+        )
+        .is_err()
+    );
+    assert!(
+        validate_signal_params(
+            SignalType::Tone,
+            &SignalParams::Tone {
+                freq: 1000.0,
+                amp: f32::NAN
+            },
+            1.0,
+            48000
+        )
+        .is_err()
+    );
+    assert!(
+        validate_signal_params(
+            SignalType::Tone,
+            &SignalParams::Tone {
+                freq: 1000.0,
+                amp: 0.5
+            },
+            f32::INFINITY,
+            48000
+        )
+        .is_err()
+    );
+    assert!(
+        validate_signal_params(
+            SignalType::WhiteNoise,
+            &SignalParams::Noise { amp: f32::NAN },
+            1.0,
+            48000
+        )
+        .is_err()
+    );
+    assert!(
+        validate_signal_params(
+            SignalType::Sweep,
+            &SignalParams::OctaveSweep {
+                start_freq: 20.0,
+                end_freq: 20000.0,
+                amp: 0.5,
+                bass_octave_duration_s: f32::NAN,
+                pre_silence_s: f32::INFINITY,
+                post_silence_s: 0.0,
+            },
+            1.0,
+            48000
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn prepare_measurement_signal_rejects_empty_generation() {
+    // Zero sample rate and sub-sample durations used to return Ok with an
+    // empty or all-silence (padding-only) stimulus.
+    assert!(
+        prepare_measurement_signal(
+            SignalType::WhiteNoise,
+            &SignalParams::Noise { amp: 0.5 },
+            1.0,
+            0
+        )
+        .is_err()
+    );
+    assert!(
+        prepare_measurement_signal(
+            SignalType::Tone,
+            &SignalParams::Tone {
+                freq: 1000.0,
+                amp: 0.5
+            },
+            1e-6,
+            48000
+        )
+        .is_err()
+    );
+    assert!(
+        generate_signal(
+            SignalType::WhiteNoise,
+            &SignalParams::Noise { amp: 0.5 },
+            1.0,
+            0
+        )
+        .is_err()
+    );
+}
+
+#[cfg(feature = "capture-io")]
+#[test]
+fn sample_format_rank_prefers_wider_formats() {
+    // Quantization SNR grows ~6.02 dB per bit (Wolfram check 6), so wider
+    // integer formats must rank ahead of narrower ones; the old table put
+    // I64/U64 last and let I8 beat U16.
+    use super::measurement::measurement_sample_format_rank as rank;
+    assert!(rank(cpal::SampleFormat::I64) < rank(cpal::SampleFormat::I32));
+    assert!(rank(cpal::SampleFormat::I32) < rank(cpal::SampleFormat::I24));
+    assert!(rank(cpal::SampleFormat::I24) < rank(cpal::SampleFormat::I16));
+    assert!(rank(cpal::SampleFormat::I16) < rank(cpal::SampleFormat::I8));
+    assert!(rank(cpal::SampleFormat::U16) < rank(cpal::SampleFormat::I8));
+    assert!(rank(cpal::SampleFormat::U64) < rank(cpal::SampleFormat::U8));
+}

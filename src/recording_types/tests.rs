@@ -321,3 +321,148 @@ fn playback_device_config_serde_roundtrip() {
     assert_eq!(decoded.num_channels, config.num_channels);
     assert_eq!(decoded.sample_rate, config.sample_rate);
 }
+
+#[test]
+fn synchronized_sweep_and_thd_compression_json_roundtrip() {
+    use super::{RecordingResult, RecordingSignalType};
+    use crate::recording_helpers::signal_type_for;
+    use crate::signal_recorder::{SignalParams, SignalType, prepare_measurement_signal};
+
+    assert_eq!(
+        signal_type_for(RecordingSignalType::SynchronizedSweep),
+        SignalType::SynchronizedSweep
+    );
+    let signal = prepare_measurement_signal(
+        SignalType::SynchronizedSweep,
+        &SignalParams::SynchronizedSweep {
+            start_freq: 20.0,
+            end_freq: 20_000.0,
+            amp: 0.5,
+        },
+        1.5,
+        48_000,
+    )
+    .expect("synchronized sweep prepares");
+    assert_ne!(signal.len(), 0);
+
+    // Fundamental 0 dB; H2 = H3 = -20 dB absolute -> relative THD =
+    // 10*log10(2 * 10^(-2) / 1) = -16.9897 dB.
+    let thd_db = RecordingResult::compute_thd_db_series(
+        &[0.0_f32, 0.0],
+        None,
+        Some(&[vec![-20.0_f32, -30.0], vec![-20.0_f32, -30.0]]),
+    )
+    .expect("thd_db computed");
+    assert!((thd_db[0] - (-16.989_700_043)).abs() < 1e-5);
+    assert!((thd_db[1] - (-26.989_700_043)).abs() < 1e-5);
+
+    let comp_db = RecordingResult::compute_two_level_compression_db(
+        &[75.0_f32, 75.0],
+        &[83.5_f32, 85.2],
+        10.0,
+    )
+    .expect("compression_db computed");
+    assert!((comp_db[0] - (-1.5)).abs() < 1e-5);
+    assert_eq!(comp_db[1], 0.0);
+
+    let rec = RecordingResult {
+        channel: 0,
+        sample_rate_hz: Some(48_000),
+        frequencies: vec![35.0, 200.0],
+        magnitude_db: vec![75.0, 75.0],
+        phase_deg: vec![0.0, 0.0],
+        thd_db: Some(thd_db.clone()),
+        compression_db: Some(comp_db.clone()),
+        ..Default::default()
+    };
+    let json = serde_json::to_string(&rec).unwrap();
+    assert!(json.contains("\"thd_db\""));
+    assert!(json.contains("\"compression_db\""));
+    let restored: RecordingResult = serde_json::from_str(&json).unwrap();
+    assert_eq!(restored.thd_db, Some(thd_db));
+    assert_eq!(restored.compression_db, Some(comp_db));
+}
+
+#[test]
+fn speaker_configuration_round_trips_unique_channel_counts() {
+    use super::speaker_configuration::SpeakerConfiguration;
+    // 4, 14 and 16 channels each belong to exactly one preset; mapping
+    // them to Custom (2 channels) broke the round-trip.
+    assert_eq!(
+        SpeakerConfiguration::from_channel_count(4),
+        SpeakerConfiguration::Stereo22
+    );
+    assert_eq!(
+        SpeakerConfiguration::from_channel_count(14),
+        SpeakerConfiguration::Immersive914
+    );
+    assert_eq!(
+        SpeakerConfiguration::from_channel_count(16),
+        SpeakerConfiguration::Immersive916
+    );
+    for config in SpeakerConfiguration::all() {
+        if SpeakerConfiguration::all()
+            .iter()
+            .filter(|other| other.channel_count() == config.channel_count())
+            .count()
+            == 1
+        {
+            assert_eq!(
+                SpeakerConfiguration::from_channel_count(config.channel_count()).channel_count(),
+                config.channel_count()
+            );
+        }
+    }
+}
+
+#[test]
+fn thd_db_series_is_relative_to_fundamental() {
+    use super::RecordingResult;
+    // Harmonic curves are absolute 20*log10|Hk| (math-dsp producer).
+    // Fundamental -20 dB with H2 = H3 = -40 dB absolute gives
+    // 10*log10((10^-4 + 10^-4) / 10^-2) = -16.9897 dB relative
+    // (Wolfram check 2); the old code reported -36.9897 dB.
+    let thd = RecordingResult::compute_thd_db_series(
+        &[-20.0_f32],
+        None,
+        Some(&[vec![-40.0_f32], vec![-40.0_f32]]),
+    )
+    .expect("thd computed");
+    assert!((thd[0] - (-16.989_700_043)).abs() < 1e-5, "got {}", thd[0]);
+}
+
+#[test]
+fn thd_db_series_harmonics_and_percent_paths_agree() {
+    use super::RecordingResult;
+    // H4 alone at -20 dB (fundamental 0 dB) is 10% THD = -20 dB; the
+    // harmonics path must not drop H4/H5 that the percent path includes.
+    let via_harmonics = RecordingResult::compute_thd_db_series(
+        &[0.0_f32],
+        None,
+        Some(&[
+            vec![-120.0_f32],
+            vec![-120.0_f32],
+            vec![-20.0_f32],
+            vec![-120.0_f32],
+        ]),
+    )
+    .expect("thd computed");
+    let via_percent = RecordingResult::compute_thd_db_series(&[0.0_f32], Some(&[10.0_f32]), None)
+        .expect("thd computed");
+    assert!(
+        (via_harmonics[0] - (-20.0)).abs() < 0.01,
+        "got {}",
+        via_harmonics[0]
+    );
+    assert!((via_harmonics[0] - via_percent[0]).abs() < 0.01);
+}
+
+#[test]
+fn compression_non_finite_bin_is_nan_not_perfect_linearity() {
+    use super::RecordingResult;
+    // 0.0 dB means "no compression"; a missing (NaN) measurement must
+    // stay distinguishable from it.
+    let comp = RecordingResult::compute_two_level_compression_db(&[75.0], &[f32::NAN], 10.0)
+        .expect("compression computed");
+    assert!(comp[0].is_nan(), "got {}", comp[0]);
+}

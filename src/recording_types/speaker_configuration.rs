@@ -127,10 +127,13 @@ impl SpeakerConfiguration {
         match count {
             2 => SpeakerConfiguration::Stereo,
             3 => SpeakerConfiguration::Stereo21,
+            4 => SpeakerConfiguration::Stereo22,
             5 => SpeakerConfiguration::Surround50,
             6 => SpeakerConfiguration::Surround51,
             8 => SpeakerConfiguration::Surround71,
             10 => SpeakerConfiguration::Surround91,
+            14 => SpeakerConfiguration::Immersive914,
+            16 => SpeakerConfiguration::Immersive916,
             _ => SpeakerConfiguration::Custom,
         }
     }

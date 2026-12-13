@@ -1132,3 +1132,25 @@ fn clock_skew_lines_mark_unknown_and_empty_runs() {
         [] as [std::string::String; 0]
     );
 }
+
+#[test]
+fn resample_bounds_use_the_actual_half_filter_length() {
+    // The math-dsp resampler FIR is 129 taps (64 each side of centre), so a
+    // fitted sweep start 32 samples into the recording would read 32
+    // zero-padded taps. The bounds guard must refuse it; with the old
+    // 16-sample margin it resampled anyway.
+    let (golden, manifest, stimulus, chirp) = fixture();
+    let input = sample_clock(&stimulus, golden.offset_samples[0], golden.skew_ppm[0], 0.0);
+    let raw_take = take(&manifest, 0, input.len());
+    let (provenance, fit) = fit_capture_clock(&manifest, &raw_take, &input, &chirp);
+    let mut fit = fit.expect("golden fixture must fit");
+    let ratio = 1.0 + fit.skew.skew_ppm / 1e6;
+    fit.skew.offset_samples = 32.0 - fit.sweep_offset as f64 * ratio;
+    let corrected = apply_clock_fit(
+        provenance,
+        Some(fit),
+        &input,
+        manifest.stimulus.total_samples,
+    );
+    assert!(corrected.samples.is_none());
+}

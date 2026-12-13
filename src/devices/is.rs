@@ -11,8 +11,15 @@ use std::sync::Arc;
 /// Case-insensitive: "ASIO:", "asio:", "Asio:" all match.
 #[must_use]
 pub fn is_asio_device(identifier: &str) -> bool {
-    identifier.len() >= ASIO_DEVICE_PREFIX.len()
-        && identifier[..ASIO_DEVICE_PREFIX.len()].eq_ignore_ascii_case(ASIO_DEVICE_PREFIX)
+    identifier
+        .get(..ASIO_DEVICE_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(ASIO_DEVICE_PREFIX))
+}
+
+/// Silence value for unsigned 32-bit PCM probe streams: the midpoint
+/// 2^31, not literal 0 (which is -1.0 full-scale DC).
+pub(super) fn probe_silence_u32() -> u32 {
+    u32::from_sample(0.0f32)
 }
 
 /// Verify which sample rate actually produces working audio callbacks on a device.
@@ -150,7 +157,7 @@ pub fn verify_working_sample_rate(
                         move |data: &mut [u32], _: &cpal::OutputCallbackInfo| {
                             cc.fetch_add(1, Ordering::Relaxed);
                             ts.fetch_add(data.len() as u64, Ordering::Relaxed);
-                            data.fill(0);
+                            data.fill(probe_silence_u32());
                         },
                         |err| log::debug!("[AUDIO] rate-probe stream error: {err}"),
                         None,

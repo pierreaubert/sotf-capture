@@ -265,8 +265,7 @@ fn capture_sweep_take(
         .iter()
         .map(|s| s.abs())
         .fold(0.0_f32, f32::max);
-    let rms =
-        (input_samples.iter().map(|s| s * s).sum::<f32>() / input_samples.len() as f32).sqrt();
+    let rms = recorded_rms(&input_samples);
     let rms_db = if rms > 0.0 {
         20.0 * rms.log10()
     } else {
@@ -617,40 +616,112 @@ pub(super) fn correction_keeps_lock(
 }
 
 /// REW-style synchronous averaging: align each accepted take at its lag,
+/// RMS of a recorded take with f64 accumulation.
+///
+/// A sequential f32 sum absorbs quiet samples on multi-million-sample
+/// takes (16M samples of 0.001 read 0.00097833 in f32 vs the true 0.001),
+/// which crosses the -60 dBFS "very quiet" warning threshold spuriously.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "Mean-square accumulates in f64; the result is an f32 level."
+)]
+pub(super) fn recorded_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mean_square = samples
+        .iter()
+        .map(|s| f64::from(*s) * f64::from(*s))
+        .sum::<f64>()
+        / samples.len() as f64;
+    mean_square.sqrt() as f32
+}
+
 /// Refine the relative lag between an aligned reference take and a candidate
 /// take to sub-sample precision using a small local cross-correlation search
 /// (`±2` samples) followed by parabolic peak interpolation.
 ///
 /// Returns the fractional sample offset to add to `base_lag` so the candidate
 /// aligns with `reference` without `±0.5..1` sample HF comb-filtering.
+#[cfg(test)]
+pub(super) fn refine_fractional_lag(reference: &[f32], candidate: &[f32], base_lag: usize) -> f64 {
+    refine_fractional_lag_signed(reference, candidate, base_lag.cast_signed())
+}
+
+/// Signed-lag core of [`refine_fractional_lag`]: aligned reference index
+/// `i` maps to candidate index `i + base_lag`.
 #[expect(
     clippy::cast_precision_loss,
-    reason = "Cross-correlation accumulation in f64."
+    clippy::cast_sign_loss,
+    reason = "Window indices are bounded by slice lengths; energies accumulate in f64."
 )]
-fn refine_fractional_lag(reference: &[f32], candidate: &[f32], base_lag: usize) -> f64 {
+fn refine_fractional_lag_signed(reference: &[f32], candidate: &[f32], base_lag: isize) -> f64 {
     const MAX_SHIFT: isize = 2;
     const SEARCH_LEN: usize = 65_536;
-    let mut scores = [0.0_f64; 5]; // shifts -2, -1, 0, +1, +2
+    if reference.len() < 64 || candidate.len() < 64 {
+        return 0.0;
+    }
+    // Search the highest-energy window of the aligned reference, not the
+    // window starting at the lag: measurement references begin with seconds
+    // of pre-silence, where every shift scores 0 and an arbitrary shift
+    // would win (a +2-sample shift nulls 12 kHz at 48 kHz in the average).
+    let window_len = reference.len().min(SEARCH_LEN);
+    let mut prefix = vec![0.0_f64; reference.len() + 1];
+    for (i, sample) in reference.iter().enumerate() {
+        prefix[i + 1] = prefix[i] + f64::from(*sample) * f64::from(*sample);
+    }
+    let mut window_start = 0_usize;
+    let mut window_energy = 0.0_f64;
+    for start in 0..=(reference.len() - window_len) {
+        let energy = prefix[start + window_len] - prefix[start];
+        if energy > window_energy {
+            window_energy = energy;
+            window_start = start;
+        }
+    }
+    if window_energy <= 0.0 {
+        return 0.0;
+    }
+    let ref_window = &reference[window_start..window_start + window_len];
+    let mut scores = [f64::NEG_INFINITY; 5]; // shifts -2, -1, 0, +1, +2
     for (idx, shift) in (-MAX_SHIFT..=MAX_SHIFT).enumerate() {
-        let cand_start = base_lag.saturating_add_signed(shift);
-        let len = reference
-            .len()
-            .min(candidate.len().saturating_sub(cand_start))
-            .min(SEARCH_LEN);
+        let cand_start = window_start.cast_signed() + base_lag + shift;
+        if cand_start < 0 {
+            continue;
+        }
+        let cand_start = cand_start as usize;
+        let len = window_len.min(candidate.len().saturating_sub(cand_start));
         if len < 64 {
             continue;
         }
         let mut dot = 0.0_f64;
+        let mut ref_energy = 0.0_f64;
+        let mut cand_energy = 0.0_f64;
         for i in 0..len {
-            dot += f64::from(reference[i]) * f64::from(candidate[cand_start + i]);
+            let r = f64::from(ref_window[i]);
+            let c = f64::from(candidate[cand_start + i]);
+            dot += r * c;
+            ref_energy += r * r;
+            cand_energy += c * c;
         }
-        scores[idx] = dot / len as f64;
+        if ref_energy > 0.0 && cand_energy > 0.0 {
+            scores[idx] = dot / (ref_energy * cand_energy).sqrt();
+        }
     }
-    let best_idx = scores
-        .iter()
-        .enumerate()
-        .max_by(|(_, a), (_, b)| a.total_cmp(b))
-        .map_or(2, |(i, _)| i);
+    // First maximum wins; a degenerate (all -inf / non-positive) search
+    // means no refinement evidence, so keep the integer lag.
+    let mut best_idx = 2_usize;
+    let mut best_score = f64::NEG_INFINITY;
+    for (idx, score) in scores.iter().enumerate() {
+        if *score > best_score {
+            best_score = *score;
+            best_idx = idx;
+        }
+    }
+    if best_score <= 0.0 {
+        return 0.0;
+    }
     let best_shift = best_idx.cast_signed() - MAX_SHIFT;
     let frac = if best_idx > 0 && best_idx + 1 < scores.len() {
         let y_prev = scores[best_idx - 1];
@@ -720,15 +791,24 @@ fn sinc8_sample(samples: &[f32], pos: f64) -> f64 {
     clippy::cast_precision_loss,
     reason = "Repeat averaging accumulates in f64 and intentionally returns f32 audio samples."
 )]
-fn average_aligned_takes(
+pub(super) fn average_aligned_takes(
     takes: &[Vec<f32>],
     lag_estimates: &[LagEstimate],
     accepted_indices: &[usize],
 ) -> Result<Vec<f32>, String> {
-    let mut common_len = 0;
+    // Lags are signed: a negative lag means the take starts before the
+    // reference origin and is zero-padded at the front; a lag at or past
+    // the take end leaves no aligned samples and is an error, not a panic.
+    let mut common_len = 0_usize;
     for &index in accepted_indices {
-        let lag = usize::try_from(lag_estimates[index].lag_samples).unwrap_or(0);
-        common_len = common_len.max(takes[index].len().saturating_sub(lag));
+        let lag = lag_estimates[index].lag_samples;
+        let extent = takes[index].len().cast_signed() - lag;
+        if extent <= 0 {
+            return Err(format!(
+                "repeat-sweep averaging: accepted take {index} has no samples past its lag ({lag})"
+            ));
+        }
+        common_len = common_len.max(extent.cast_unsigned());
     }
     if common_len == 0 {
         return Err(
@@ -736,20 +816,32 @@ fn average_aligned_takes(
         );
     }
     let ref_idx = accepted_indices[0];
-    let ref_lag = usize::try_from(lag_estimates[ref_idx].lag_samples).unwrap_or(0);
-    let ref_slice = &takes[ref_idx][ref_lag..];
+    let ref_lag = lag_estimates[ref_idx].lag_samples;
+    let ref_aligned: Vec<f32> = (0..(takes[ref_idx].len().cast_signed() - ref_lag).cast_unsigned())
+        .map(|i| {
+            let src = i.cast_signed() + ref_lag;
+            if src < 0 {
+                0.0
+            } else {
+                takes[ref_idx][src.cast_unsigned()]
+            }
+        })
+        .collect();
 
     let mut sum = vec![0.0_f64; common_len];
     for &index in accepted_indices {
-        let lag = usize::try_from(lag_estimates[index].lag_samples).unwrap_or(0);
+        let lag = lag_estimates[index].lag_samples;
         let delta = if index == ref_idx {
             0.0
         } else {
-            refine_fractional_lag(ref_slice, &takes[index], lag)
+            refine_fractional_lag_signed(&ref_aligned, &takes[index], lag)
         };
         if delta.abs() < 1e-4 {
-            for (out, &sample) in sum.iter_mut().zip(takes[index][lag..].iter()) {
-                *out += f64::from(sample);
+            for (i, out) in sum.iter_mut().enumerate() {
+                let src = i.cast_signed() + lag;
+                if src >= 0 && src.cast_unsigned() < takes[index].len() {
+                    *out += f64::from(takes[index][src.cast_unsigned()]);
+                }
             }
         } else {
             let base = lag as f64 + delta;
@@ -925,9 +1017,7 @@ pub(super) fn transfer_function_noise_floor_db(
     let seg_fft = planner.plan_fft_forward(seg_len);
     let seg_bins = seg_len / 2 + 1;
     let window: Vec<f64> = (0..seg_len)
-        .map(|i| {
-            0.5 * (1.0 - (2.0 * std::f64::consts::PI * i as f64 / seg_len as f64).cos())
-        })
+        .map(|i| 0.5 * (1.0 - (2.0 * std::f64::consts::PI * i as f64 / seg_len as f64).cos()))
         .collect();
     let window_energy: f64 = window.iter().map(|w| w * w).sum::<f64>().max(1e-20);
 
@@ -1564,8 +1654,7 @@ pub(super) fn analyze_sweep_takes(
         interpolate_log_frequency_grid(freqs, values, &analysis.frequencies)
     });
     let noise_floor_column = noise_floor_grid.as_ref().map(|(freqs, values)| {
-        let mut interpolated =
-            interpolate_log_frequency_grid(freqs, values, &analysis.frequencies);
+        let mut interpolated = interpolate_log_frequency_grid(freqs, values, &analysis.frequencies);
         if let Some(comp) = compensation {
             for (freq, floor) in analysis.frequencies.iter().zip(interpolated.iter_mut()) {
                 *floor -= comp.interpolate_at(*freq);

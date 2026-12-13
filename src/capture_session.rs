@@ -505,6 +505,22 @@ impl CaptureSessionPlan {
                 "capture session exceeds the 1024-take metadata limit",
             ));
         }
+        // Handoff publication inventories up to 7 artifacts per take
+        // (raw, processed, response, magnitude, impulse JSON, impulse
+        // CSV, coherence), one calibration per microphone, and a fixed
+        // set of session files, against the 4096-artifact budget that
+        // autoeq-core enforces at publication time. Reject here so an
+        // over-budget matrix fails before capture, not after it.
+        let artifact_count = take_count
+            .checked_mul(7)
+            .and_then(|count| count.checked_add(self.microphones.len()))
+            .and_then(|count| count.checked_add(8))
+            .ok_or_else(|| reject("capture artifact count overflow"))?;
+        if artifact_count > 4096 {
+            return Err(reject(
+                "capture session exceeds the handoff artifact budget (4096 artifacts)",
+            ));
+        }
         if let Some(room) = &self.room_dimensions {
             let volume = room.length * room.width * room.height;
             if ![room.length, room.width, room.height, volume]
@@ -713,9 +729,10 @@ impl CaptureSessionPlan {
             ((sweep_seconds + 4.0) * f64::from(self.sample_rate_hz)).ceil() as usize,
         )
         .map_err(|error| reject(&error))?;
-        if sweep.amplitude as f32 == 0.0
-            || sweep.duration_secs * f64::from(self.sample_rate_hz) < 2.0
-        {
+        // The minimum-samples check must price the weighted span too:
+        // with bass weighting the nominal duration is only a floor and
+        // the played sweep extends far past it.
+        if sweep.amplitude as f32 == 0.0 || sweep_seconds * f64::from(self.sample_rate_hz) < 2.0 {
             return Err(reject(
                 "sweep must have at least two samples and a representable nonzero amplitude",
             ));
