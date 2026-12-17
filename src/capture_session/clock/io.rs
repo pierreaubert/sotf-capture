@@ -232,7 +232,13 @@ pub fn clock_skew_lines(report: &ClockProcessedManifest) -> Vec<String> {
 #[must_use]
 pub fn clock_skew_warnings(report: &ClockProcessedManifest) -> Vec<String> {
     let mut warnings = Vec::new();
-    let mut skews: Vec<f64> = Vec::new();
+    // Wander is variation of one device's clock over time. Pooling skews
+    // across input devices measures fixed inter-device crystal offsets
+    // instead: two stable devices at +90/-90 ppm would read as 180 ppm
+    // of "instability" even though each take is corrected with its own
+    // fit and shorter takes cannot change a fixed offset.
+    let mut skews_by_device: std::collections::BTreeMap<&str, Vec<f64>> =
+        std::collections::BTreeMap::new();
     for take in &report.takes {
         if let Some(reason) = take.clock.magnitude_only_reason.as_deref() {
             warnings.push(format!(
@@ -241,7 +247,10 @@ pub fn clock_skew_warnings(report: &ClockProcessedManifest) -> Vec<String> {
             ));
         }
         if let Some(ppm) = take.clock.skew_ppm.filter(|value| value.is_finite()) {
-            skews.push(ppm);
+            skews_by_device
+                .entry(take.raw.device_id.as_str())
+                .or_default()
+                .push(ppm);
             if ppm.abs() > CLOCK_SKEW_SEVERE_PPM {
                 warnings.push(format!(
                     "take {} skew {ppm:+.1} ppm exceeds {CLOCK_SKEW_SEVERE_PPM:.0} ppm — corrected, but verify the clock is stable",
@@ -250,14 +259,18 @@ pub fn clock_skew_warnings(report: &ClockProcessedManifest) -> Vec<String> {
             }
         }
     }
-    if skews.len() >= 2 {
-        let spread = skews.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b))
-            - skews.iter().fold(f64::INFINITY, |a, &b| a.min(b));
-        if spread > CLOCK_SKEW_SPREAD_PPM {
-            warnings.push(format!(
-                "clock skew wanders {spread:.0} ppm across takes (>{CLOCK_SKEW_SPREAD_PPM:.0} ppm) — suspect USB-clock instability; prefer shorter takes, more repeats, or a single-clock rig"
-            ));
-        }
+    let worst_spread = skews_by_device
+        .values()
+        .filter(|skews| skews.len() >= 2)
+        .map(|skews| {
+            skews.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b))
+                - skews.iter().fold(f64::INFINITY, |a, &b| a.min(b))
+        })
+        .fold(0.0_f64, f64::max);
+    if worst_spread > CLOCK_SKEW_SPREAD_PPM {
+        warnings.push(format!(
+            "clock skew wanders {worst_spread:.0} ppm across takes (>{CLOCK_SKEW_SPREAD_PPM:.0} ppm) — suspect USB-clock instability; prefer shorter takes, more repeats, or a single-clock rig"
+        ));
     }
     warnings
 }
@@ -658,7 +671,8 @@ pub fn process_capture_session_with_options(
             cached_compensations.insert(calibration.microphone_id.as_str(), comp);
         }
     }
-    let session_band_hz = (session_low_hz < session_high_hz).then_some((session_low_hz, session_high_hz));
+    let session_band_hz =
+        (session_low_hz < session_high_hz).then_some((session_low_hz, session_high_hz));
 
     let mut take_fits = Vec::new();
     for (index, take) in manifest.takes.iter().enumerate() {

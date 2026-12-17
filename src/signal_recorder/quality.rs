@@ -675,7 +675,15 @@ pub fn detect_impulsive_noise(
         });
     }
     rms_blocks.sort_by(f64::total_cmp);
-    let median_rms = rms_blocks[rms_blocks.len() / 2];
+    // True median: for even block counts the upper middle element at
+    // len/2 understates peak-to-median by 20*log10(upper/true) and can
+    // flip the 12 dB verdict (Wolfram check 11).
+    let mid = rms_blocks.len() / 2;
+    let median_rms = if rms_blocks.len().is_multiple_of(2) && mid > 0 {
+        f64::midpoint(rms_blocks[mid - 1], rms_blocks[mid])
+    } else {
+        rms_blocks[mid]
+    };
     let rel_to_peak_db = 20.0 * (max_rms / causal_peak).log10();
     let peak_to_median_db = if median_rms > 1e-18 {
         20.0 * (max_rms / median_rms).log10()
@@ -741,6 +749,29 @@ mod impulsive_noise_tests {
             !noisy_res.is_impulsive,
             "stationary white noise should not trigger impulsive warning: {noisy_res:?}"
         );
+    }
+
+    #[test]
+    fn peak_to_median_uses_the_true_median_for_even_block_counts() {
+        // Exactly four 20 ms blocks with RMS {1,2,6,20} x 1e-3: the true
+        // median is 4e-3 (PMR 13.98 dB, flagged), the upper median 6e-3
+        // reports 10.46 dB and misses the 12 dB warn (Wolfram check 11).
+        // Layout: causal_len 1000, guard at 85% of 5695 = 4840, so the
+        // scored region is exactly 4 blocks of 960 samples at 48 kHz.
+        let mut ir = vec![0.0_f64; 5_695];
+        ir[40] = 1.0;
+        for (block, rms) in [1e-3_f64, 2e-3, 6e-3, 20e-3].iter().enumerate() {
+            for sample in &mut ir[1_000 + block * 960..1_000 + (block + 1) * 960] {
+                *sample = *rms;
+            }
+        }
+        let res = detect_impulsive_noise(&ir, 1_000, 48_000).unwrap();
+        assert!(
+            (res.peak_to_median_db - 13.979_400_087).abs() < 1e-6,
+            "PMR {} dB",
+            res.peak_to_median_db
+        );
+        assert!(res.is_impulsive, "{res:?}");
     }
 
     #[test]

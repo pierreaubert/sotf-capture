@@ -1082,6 +1082,10 @@ fn clock_skew_warnings_flag_severe_skew_and_wander() {
     let root = write_golden_directory();
     let output = root.path().join("processed");
     let mut report = io::process_capture_session(root.path(), &output).unwrap();
+    // Wander is per-device (see clock_skew_wander_is_measured_per_device):
+    // put both takes on the one clock whose instability this test flags.
+    let shared = report.takes[0].raw.device_id.clone();
+    report.takes[1].raw.device_id = shared;
     report.takes[0].clock.skew_ppm = Some(150.0);
     report.takes[0].clock.magnitude_only_reason = None;
     report.takes[1].clock.skew_ppm = Some(-120.0);
@@ -1105,6 +1109,41 @@ fn clock_skew_warnings_flag_severe_skew_and_wander() {
     assert_eq!(
         io::clock_skew_warnings(&report),
         [] as [std::string::String; 0]
+    );
+}
+
+#[test]
+fn clock_skew_wander_is_measured_per_device_not_pooled() {
+    let root = write_golden_directory();
+    let output = root.path().join("processed");
+    let mut report = io::process_capture_session(root.path(), &output).unwrap();
+    assert_ne!(
+        report.takes[0].raw.device_id, report.takes[1].raw.device_id,
+        "fixture must span two input devices"
+    );
+    // Two perfectly stable clocks at fixed opposite offsets: the pooled
+    // spread is inter-device disparity, not wander, and each take is
+    // corrected with its own fit, so no instability warning may fire.
+    report.takes[0].clock.skew_ppm = Some(90.0);
+    report.takes[0].clock.magnitude_only_reason = None;
+    report.takes[1].clock.skew_ppm = Some(-90.0);
+    report.takes[1].clock.magnitude_only_reason = None;
+    let warnings = io::clock_skew_warnings(&report);
+    assert!(
+        !warnings.iter().any(|warning| warning.contains("wanders")),
+        "stable per-device offsets must not read as wander: {warnings:?}"
+    );
+    // The same two skews on one shared device are genuine wander.
+    let shared_raw = report.takes[0].raw.device_id.clone();
+    let shared_clock = report.takes[0].clock.device_id.clone();
+    report.takes[1].raw.device_id = shared_raw;
+    report.takes[1].clock.device_id = shared_clock;
+    let warnings = io::clock_skew_warnings(&report);
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("wanders 180 ppm")),
+        "{warnings:?}"
     );
 }
 

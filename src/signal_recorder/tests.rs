@@ -500,6 +500,29 @@ fn test_generate_signal_dirac() {
 }
 
 #[test]
+fn prepared_dirac_keeps_its_impulse() {
+    // The raw Dirac impulse sits at sample 0, where the standard Hann
+    // fade-in is exactly 0 (Wolfram check 10), so routing preparation
+    // through the fade played pure silence. The impulse must survive at
+    // the first post-padding sample with its full amplitude.
+    let prepared = prepare_measurement_signal(
+        SignalType::Dirac,
+        &SignalParams::Dirac { amp: 0.5 },
+        1.0,
+        48_000,
+    )
+    .expect("Dirac prepares");
+    assert_eq!(prepared.len(), 72_000);
+    assert_eq!(prepared[12_000], 0.5);
+    assert!(
+        prepared
+            .iter()
+            .enumerate()
+            .all(|(idx, &s)| idx == 12_000 || s == 0.0)
+    );
+}
+
+#[test]
 fn test_generate_signal_type_mismatch() {
     // Wrong params for signal type should fail
     let params = SignalParams::Tone {

@@ -100,6 +100,10 @@ pub struct CaptureLevelMeter {
     peak_hold_lin_bits: AtomicU32,
     max_rms_sq_bits: AtomicU32,
     clipped_samples: AtomicU64,
+    /// Clipped samples in the most recent block only: `snapshot().zone`
+    /// is the zone of the most recent block, so it must not latch on
+    /// the cumulative count (`saw_red`/`gain_advice` do the latching).
+    last_block_clipped_samples: AtomicU64,
     blocks: AtomicU64,
 }
 
@@ -145,6 +149,7 @@ impl CaptureLevelMeter {
             peak_hold_lin_bits: AtomicU32::new(ZERO_BITS),
             max_rms_sq_bits: AtomicU32::new(ZERO_BITS),
             clipped_samples: AtomicU64::new(0),
+            last_block_clipped_samples: AtomicU64::new(0),
             blocks: AtomicU64::new(0),
         }
     }
@@ -156,6 +161,7 @@ impl CaptureLevelMeter {
         self.peak_hold_lin_bits.store(ZERO_BITS, Ordering::Relaxed);
         self.max_rms_sq_bits.store(ZERO_BITS, Ordering::Relaxed);
         self.clipped_samples.store(0, Ordering::Relaxed);
+        self.last_block_clipped_samples.store(0, Ordering::Relaxed);
         self.blocks.store(0, Ordering::Relaxed);
     }
 
@@ -231,6 +237,8 @@ impl CaptureLevelMeter {
         if clipped > 0 {
             self.clipped_samples.fetch_add(clipped, Ordering::Relaxed);
         }
+        self.last_block_clipped_samples
+            .store(clipped, Ordering::Relaxed);
         let rms_sq_bits = encode_positive(max_rms_sq);
         let peak_bits = encode_positive(max_peak);
         self.rms_sq_bits.store(rms_sq_bits, Ordering::Relaxed);
@@ -269,6 +277,8 @@ impl CaptureLevelMeter {
         if clipped > 0 {
             self.clipped_samples.fetch_add(clipped, Ordering::Relaxed);
         }
+        self.last_block_clipped_samples
+            .store(clipped, Ordering::Relaxed);
         let rms_sq = (sum_sq / frames as f64) as f32;
         let rms_sq_bits = encode_positive(rms_sq);
         let peak_bits = encode_positive(peak);
@@ -292,7 +302,10 @@ impl CaptureLevelMeter {
             peak_hold_dbfs: decode_peak_dbfs(self.peak_hold_lin_bits.load(Ordering::Relaxed)),
             max_rms_dbfs: decode_rms_sq_dbfs(self.max_rms_sq_bits.load(Ordering::Relaxed)),
             clipped_samples,
-            zone: CaptureLevelSnapshot::zone_for(peak_dbfs, clipped_samples),
+            zone: CaptureLevelSnapshot::zone_for(
+                peak_dbfs,
+                self.last_block_clipped_samples.load(Ordering::Relaxed),
+            ),
         }
     }
 
@@ -331,6 +344,24 @@ mod tests {
         assert!(snap.rms_dbfs.is_some_and(|rms| (rms - -12.0).abs() < 0.2));
         assert_eq!(snap.gain_advice(), None);
         assert!(!snap.saw_red());
+    }
+
+    #[test]
+    fn zone_follows_the_most_recent_block_not_cumulative_clipping() {
+        // `zone` is documented as the zone of the most recent block; the
+        // snapshot used to feed it the cumulative clipped-sample count,
+        // so one clipped sample pinned the live bar at Clipping for the
+        // rest of the take. The take-level verdict stays latched where
+        // it belongs: clipped_samples, saw_red(), and gain_advice().
+        let meter = CaptureLevelMeter::new();
+        meter.record_mono(&[1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(meter.snapshot().zone, LevelZone::Clipping);
+        meter.record_mono(&[0.01; 512]);
+        let snap = meter.snapshot();
+        assert_eq!(snap.zone, LevelZone::Low, "{snap:?}");
+        assert_eq!(snap.clipped_samples, 1);
+        assert!(snap.saw_red());
+        assert_eq!(snap.gain_advice(), Some(GainAdvice::LowerMicrophoneGain));
     }
 
     #[test]

@@ -33,12 +33,17 @@ impl Default for PlaybackDeviceConfig {
 
 impl PlaybackDeviceConfig {
     /// Calculate total number of interface channels from all speaker mappings
+    ///
+    /// `interface_channels` hold physical output indices, so the stream
+    /// must be wide enough to address the highest one: mappings `[0]`
+    /// and `[3]` need 4 channels, not the mapped-channel count of 2.
     #[must_use]
     pub fn total_interface_channels(&self) -> usize {
         self.channel_mappings
             .iter()
-            .map(super::channel_mapping::ChannelMapping::channel_count)
-            .sum()
+            .flat_map(|mapping| mapping.interface_channels.iter().copied())
+            .max()
+            .map_or(0, |highest| highest.saturating_add(1))
     }
 
     /// Update `num_channels` to match total interface channels

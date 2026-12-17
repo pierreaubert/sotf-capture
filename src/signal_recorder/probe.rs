@@ -413,11 +413,7 @@ fn probe_channel_delays_core(
             -120.0
         };
 
-        // SNR: peak / median of envelope
-        let mut sorted_env = xcorr.envelope.clone();
-        sorted_env.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let median = f64::from(sorted_env[sorted_env.len() / 2].max(1e-10));
-        let snr_db = 20.0 * (f64::from(peak_value) / median).log10();
+        let snr_db = probe_snr_db(&xcorr.envelope, segment.len(), peak_value);
 
         log::info!(
             "[probe] Ch {} '{}': arrival={:.3}ms, gain={:.1}dB, SNR={:.1}dB{}",
@@ -492,4 +488,52 @@ fn probe_channel_delays_core(
         recorded,
         input_sr,
     ))
+}
+
+/// Probe SNR in dB: correlation peak over the median envelope level.
+///
+/// The envelope spans the padded FFT length
+/// `next_power_of_two(probe + recorded)`, but only the first
+/// `valid_lags` (the recorded length) are physical positive lags — the
+/// same restriction the upstream peak search applies. Median over the
+/// whole buffer lets the near-zero padding drag the median down and
+/// inflate the SNR by tens of dB once the length crosses a power of
+/// two (Wolfram check 12).
+fn probe_snr_db(envelope: &[f32], valid_lags: usize, peak_value: f32) -> f64 {
+    let valid = &envelope[..valid_lags.min(envelope.len())];
+    if valid.is_empty() {
+        return 20.0 * (f64::from(peak_value) / 1e-10).log10();
+    }
+    let mut sorted_env = valid.to_vec();
+    sorted_env.sort_by(f32::total_cmp);
+    let mid = sorted_env.len() / 2;
+    let median = if sorted_env.len().is_multiple_of(2) && mid > 0 {
+        f64::midpoint(f64::from(sorted_env[mid - 1]), f64::from(sorted_env[mid]))
+    } else {
+        f64::from(sorted_env[mid])
+    }
+    .max(1e-10);
+    20.0 * (f64::from(peak_value) / median).log10()
+}
+
+#[cfg(test)]
+mod probe_snr_tests {
+    use super::probe_snr_db;
+
+    #[test]
+    fn snr_median_ignores_fft_padding_beyond_recorded_window() {
+        // The correlation envelope spans the padded FFT length
+        // next_power_of_two(probe + recorded); only the first
+        // recorded-length lags are physical. Median valid-lag level is
+        // 5 here, but four near-zero padded lags drag a whole-envelope
+        // median to 1, inflating the SNR by 20*log10(5)
+        // (Wolfram check 12).
+        let envelope = [2.0_f32, 4.0, 6.0, 8.0, 0.0, 0.0, 0.0, 0.0];
+        let snr = probe_snr_db(&envelope, 4, 10.0);
+        let expected = 20.0 * (10.0_f64 / 5.0).log10();
+        assert!(
+            (snr - expected).abs() < 1e-9,
+            "SNR {snr} dB, want {expected} dB"
+        );
+    }
 }

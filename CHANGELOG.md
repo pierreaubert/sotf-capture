@@ -25,6 +25,32 @@ User-facing changes to `sotf-capture` are recorded here.
 
 ### Fixed
 
+- Dirac preparation no longer erases the impulse: the Hann fade-in is zero at sample 0, exactly where the
+  generator places it, so prepared Dirac stimuli played silence; Dirac now skips the fades (padding kept).
+- Stimulus duration mirrors match their generators exactly (Wolfram checks 8–9): the synchronized-sweep
+  predictor no longer clamps `f2` (changing the Novak integer `k` for spans under 0.1%), the session
+  bass-weighted span uses the generator's clamped ≥ 1 Hz start (as do the reported frequency bounds), and
+  a sub-sample duration that generates zero frames is rejected instead of reporting a padding-only playback
+  as valid.
+- `RecordingResult` gap handling is consistent: `thd_db`, `compression_db`, `harmonic_distortion_db`, and
+  `spectrogram_db` carry NaN-as-null JSON gaps like the other sparse series (one missing compression bin previously made the
+  whole result un-deserializable), missing THD bins report NaN instead of a fabricated −120 dB, and the
+  percent fallback refuses series that do not match the fundamental grid. CSV enrichment now also recovers
+  `thd_db` for complete older results, and sidecar stimulus restore no longer wipes a `stimulus_config`
+  loaded from session JSON when the sidecar has no entry for that source.
+- `SpeakerConfiguration::from_channel_count(12)` resolves to a 12-channel preset instead of 2-channel
+  `Custom`, and `total_interface_channels` reports the physical stream width (highest index + 1).
+- Localization evidence integrity (Wolfram checks 13–15): relative TDOAs are always referenced to plan
+  microphone 0 (a refused microphone-0 arrival no longer reframes a repeat against another microphone),
+  emitter mode re-checks the fixed-reference basis per take so thinner repeats cannot publish
+  source-minus-emitter ranges, combined arrival evidence comes from one real (medoid) repeat instead of
+  independently medianed arrivals, and the emitter anchor check scales the survey to raw-clock samples
+  (including emitter delay) before comparing.
+- Median definitions are exact where labeled (Wolfram checks 11–12): impulsive-noise PMR uses the true
+  median for even block counts, probe SNR medians only over physical positive lags (FFT padding no longer
+  inflates it) with the true median, the coherence sidecar force-emits its top band bin, the live level
+  zone follows the most recent block instead of latching on cumulative clipping, and clock-skew wander is
+  measured per input device instead of pooling fixed inter-device offsets.
 - Calibration files support `.cal`/`.frd` comments with frequencies sorted and deduplicated; in-memory SPL is
   calibrated and validated upfront with CLI pre-warp clipping removed.
 - Phase export writes a compact hybrid CSV grid intersected with session calibration bounds, coherent phase

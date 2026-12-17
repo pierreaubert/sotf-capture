@@ -252,7 +252,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "sotf-metaheuristics-nature",
+ "sotf-midi",
 ]
 
 [[package]]
@@ -2415,16 +2415,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
-name = "rand_distr"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d431c2703ccf129de4d45253c03f49ebb22b97d6ad79ee3ecfc7e3f4862c1d8"
-dependencies = [
- "num-traits",
- "rand",
-]
-
-[[package]]
 name = "rand_pcg"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2664,6 +2654,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "sofa-reader",
+ "sotf-midi",
  "tempfile",
  "tokio",
  "zip",
@@ -3117,16 +3108,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "sotf-metaheuristics-nature"
-version = "10.1.0"
-source = "git+https://github.com/pierreaubert/sotf-3rdparties?rev=e2bd32ed1594103ad31a77b79ae078ff0cf8f395#e2bd32ed1594103ad31a77b79ae078ff0cf8f395"
+name = "sotf-midi"
+version = "0.2.0"
+source = "git+https://github.com/pierreaubert/sotf-midi?rev=7b631e243d7c7f1b597fee39d44f188a4fb55f2c#7b631e243d7c7f1b597fee39d44f188a4fb55f2c"
 dependencies = [
- "getrandom 0.4.4",
- "num-traits",
- "rand",
- "rand_chacha",
- "rand_distr",
+ "directories",
+ "log",
  "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

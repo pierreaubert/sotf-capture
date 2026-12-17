@@ -1309,14 +1309,22 @@ fn emitter_anchor_check(
         let Some(mic_position) = mic.position_m else {
             continue;
         };
-        let surveyed = mic_position
+        // `measured` is in raw mic-clock samples; the survey converts to
+        // stimulus-clock samples. Scale by the same ratio (and include
+        // the calibrated emitter delay, as the clock fit does) or the
+        // comparison fabricates (ratio - 1) * surveyed of disagreement
+        // at high skew (Wolfram check 15).
+        let emitter_delay_s = emitter.emitter_delay_calibration_ms.unwrap_or(0.0) / 1000.0;
+        let surveyed = (mic_position
             .iter()
             .zip(emitter.position_m)
             .map(|(a, b)| (a - b).powi(2))
             .sum::<f64>()
             .sqrt()
             / emitter.sound_speed_m_s
-            * rate;
+            + emitter_delay_s)
+            * rate
+            * ratio;
         let disagreement = (measured - surveyed).abs();
         if disagreement > worst {
             worst = disagreement;
@@ -1446,8 +1454,9 @@ fn loopback_cells(
 ///
 /// Raw arrivals map through the fitted clock whose offset excludes the
 /// surveyed emitter propagation, so the residual is the source travel.
-/// Takes without the fixed-acoustic-reference basis never reach here:
-/// the session mode decision already excluded them.
+/// Takes without the fixed-acoustic-reference basis are refused per
+/// cell: the session mode decision only inspects the selected groups,
+/// while rows are built for every repeat.
 #[expect(
     clippy::cast_precision_loss,
     reason = "Sample counts convert to f64 meters; bounded recordings stay far below precision limits."
@@ -1496,6 +1505,15 @@ fn emitter_cells(
             cells.push(refused_cell(&mic.id, "clock_uncorrected"));
             continue;
         };
+        // The mode decision inspects only the selected (fullest) group
+        // per source, but rows are built for every repeat: re-check the
+        // basis here so a take from a thinner repeat whose fit still
+        // contains the emitter travel cannot publish
+        // source-minus-emitter distance as its range.
+        if take.clock.basis != CaptureClockBasis::FixedAcousticReference {
+            cells.push(refused_cell(&mic.id, "clock_uncorrected"));
+            continue;
+        }
         let ratio = 1.0 + fit.skew.skew_ppm / 1e6;
         let prop = (arrival.direct_samples - fit.skew.offset_samples) / ratio - sweep_offset;
         let Some(distance) = propagation_to_meters(prop, rate, sound_speed, source, mic_bias_m)
@@ -1560,7 +1578,12 @@ fn relative_cells(
     skew_ratio: f64,
 ) -> SourceRanges {
     let source = &report.plan.sources[group.source_index];
-    let reference = report.plan.microphones.iter().find_map(|mic| {
+    // The reference is always plan microphone 0 (`tdoa_samples_vs_first`):
+    // falling back to the first *usable* microphone reframes this
+    // repeat against a different origin, and the cross-repeat median in
+    // combine_mic_cells then mixes frames (Wolfram check 13). A repeat
+    // without a usable microphone-0 arrival contributes no delays.
+    let reference = report.plan.microphones.first().and_then(|mic| {
         group
             .take_indices
             .iter()
@@ -1762,8 +1785,9 @@ fn combine_repeat_rows(
 /// commute with the affine delay-to-distance conversion) rejects a wild
 /// repeat; the inter-repeat spread widens sigma in quadrature with the
 /// median estimator sigma, so disagreement visibly downweights the cell
-/// instead of silently averaging away. Evidence takes the median arrival
-/// and reference, the minimum confidence, and the most common band.
+/// instead of silently averaging away. Evidence takes the medoid
+/// repeat's arrival/reference pair, the minimum confidence, and the
+/// most common band.
 /// A microphone with no usable repeat keeps the most common refusal
 /// token. Deterministic throughout, total on all inputs.
 fn combine_mic_cells(microphone_id: &str, cells: &[&RangeCell]) -> RangeCell {
@@ -1771,16 +1795,6 @@ fn combine_mic_cells(microphone_id: &str, cells: &[&RangeCell]) -> RangeCell {
     distances.sort_by(f64::total_cmp);
     let mut sigmas: Vec<f64> = cells.iter().filter_map(|cell| cell.sigma_m).collect();
     sigmas.sort_by(f64::total_cmp);
-    let mut arrivals: Vec<f64> = cells
-        .iter()
-        .filter_map(|cell| cell.arrival_samples)
-        .collect();
-    arrivals.sort_by(f64::total_cmp);
-    let mut references: Vec<f64> = cells
-        .iter()
-        .filter_map(|cell| cell.reference_arrival_samples)
-        .collect();
-    references.sort_by(f64::total_cmp);
     let mut tdoas: Vec<f64> = cells
         .iter()
         .filter_map(|cell| cell.tdoa_samples_vs_first)
@@ -1804,21 +1818,55 @@ fn combine_mic_cells(microphone_id: &str, cells: &[&RangeCell]) -> RangeCell {
         .iter()
         .filter_map(|cell| cell.confidence_db)
         .reduce(f64::min);
+    // Evidence must come from one real repeat: arrivals sit on different
+    // capture calls with different startup offsets, and the difference
+    // of independent medians need not equal the median propagation
+    // (Wolfram check 14). Publish the medoid repeat's pair — the cell
+    // closest to the median distance (or median TDOA when unranged).
+    let evidence = match (distance_m, tdoa_samples_vs_first) {
+        (Some(median_distance), _) => cells
+            .iter()
+            .filter(|cell| cell.distance_m.is_some())
+            .min_by(|a, b| {
+                let da = (a.distance_m.unwrap_or(f64::NAN) - median_distance).abs();
+                let db = (b.distance_m.unwrap_or(f64::NAN) - median_distance).abs();
+                da.total_cmp(&db)
+            }),
+        (None, Some(median_tdoa)) => cells
+            .iter()
+            .filter(|cell| cell.tdoa_samples_vs_first.is_some())
+            .min_by(|a, b| {
+                let da = (a.tdoa_samples_vs_first.unwrap_or(f64::NAN) - median_tdoa).abs();
+                let db = (b.tdoa_samples_vs_first.unwrap_or(f64::NAN) - median_tdoa).abs();
+                da.total_cmp(&db)
+            }),
+        (None, None) => None,
+    };
     RangeCell {
         microphone_id: microphone_id.into(),
         distance_m,
         sigma_m,
-        arrival_samples: median_sorted(&arrivals),
-        reference_arrival_samples: median_sorted(&references),
+        arrival_samples: evidence.and_then(|cell| cell.arrival_samples),
+        reference_arrival_samples: evidence.and_then(|cell| cell.reference_arrival_samples),
         tdoa_samples_vs_first,
         tdoa_sigma_samples,
         band: most_common(cells.iter().filter_map(|cell| cell.band.clone())),
         confidence_db,
         // Reason explains a refused or relative-only cell; a ranged
         // combined cell must not inherit a minority repeat's refusal
-        // token just because ranged repeats carry no reason to vote.
+        // token, and a valid relative combined cell must only vote among
+        // repeats that actually produced a TDOA (not repeats refused when
+        // microphone 0 was unusable).
         reason: if distance_m.is_some() {
             None
+        } else if tdoa_samples_vs_first.is_some() {
+            most_common(
+                cells
+                    .iter()
+                    .filter(|cell| cell.tdoa_samples_vs_first.is_some())
+                    .filter_map(|cell| cell.reason.as_deref()),
+            )
+            .map(str::to_string)
         } else {
             most_common(cells.iter().filter_map(|cell| cell.reason.as_deref())).map(str::to_string)
         },
@@ -4277,6 +4325,202 @@ mod tests {
         }
         let lines = localization_summary_lines(&localized);
         assert!(lines[1].contains("relative delays for 4/4"));
+    }
+
+    #[test]
+    fn relative_repeats_stay_referenced_to_plan_microphone_zero() {
+        // Two relative repeats; microphone 0's repeat-1 takes are
+        // silenced after synthesis so their arrivals are refused. The
+        // combined delays must still be vs plan microphone 0 (repeat 0
+        // alone votes): picking the first *usable* microphone per
+        // repeat reframed repeat 1 against mic-1 and the cross-repeat
+        // median then belonged to no reference frame, off by half the
+        // mic-0/mic-1 delay (Wolfram check 13).
+        let harness = harness_repeats(HarnessMode::Relative, 2, None, None, golden());
+        for take in &harness.report.takes {
+            if take.raw.microphone_id == "mic-0" && take.raw.repeat_index == 1 {
+                crate::signal_recorder::write_wav_file(
+                    &harness.output.path().join(&take.raw.wav_file),
+                    &vec![0.0_f32; take.raw.samples],
+                    harness.golden.sample_rate_hz,
+                    1,
+                )
+                .unwrap();
+            }
+        }
+        let localized = localize_session(
+            &harness.report,
+            harness.raw_root.path(),
+            harness.output.path(),
+            &harness.fits,
+        );
+        assert_eq!(localized.mode, LocalizationMode::RelativeOnly);
+        let rate = f64::from(harness.golden.sample_rate_hz);
+        for row in &localized.ranges {
+            let source = harness.golden.sources_m[&row.source_id];
+            let first = harness.golden.microphones_m["mic-0"];
+            for cell in &row.cells {
+                let microphone = harness.golden.microphones_m[&cell.microphone_id];
+                let expected = (distance_meter(source, microphone) - distance_meter(source, first))
+                    / harness.golden.sound_speed_m_s
+                    * rate;
+                let delay = cell.tdoa_samples_vs_first.unwrap_or(f64::NAN);
+                assert!(
+                    (delay - expected).abs() < 0.2,
+                    "{} {}: got {delay}, want {expected} (vs mic-0)",
+                    row.source_id,
+                    cell.microphone_id
+                );
+                assert_eq!(
+                    cell.reason.as_deref(),
+                    Some("no_absolute_time_origin"),
+                    "{} {}: valid combined TDOA must not inherit refusal reason from repeat missing mic-0",
+                    row.source_id,
+                    cell.microphone_id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn emitter_mode_refuses_takes_without_fixed_reference_basis() {
+        // The session mode is decided from the fullest group per source
+        // (repeat 0 wins the tie), but ranges are built from every
+        // repeat. A repeat-1 take whose fit never had the surveyed
+        // emitter travel removed (ArrivalAligned: offset larger by that
+        // travel) must be refused inside emitter_cells, or its range
+        // comes out as source distance minus emitter distance and the
+        // two-repeat median lands halfway to that error.
+        let mut harness = harness_repeats(HarnessMode::Emitter, 2, None, None, golden());
+        let rate = f64::from(harness.golden.sample_rate_hz);
+        let emitter = harness.golden.timing_emitter_m;
+        let mic1 = harness.golden.microphones_m["mic-1"];
+        let travel_samples = distance_meter(emitter, mic1) / harness.golden.sound_speed_m_s * rate;
+        for (index, take) in harness.report.takes.iter_mut().enumerate() {
+            if take.raw.microphone_id == "mic-1" && take.raw.repeat_index == 1 {
+                take.clock.basis = CaptureClockBasis::ArrivalAligned;
+                let fit = harness.fits[index].as_mut().expect("harness fit");
+                let ratio = 1.0 + fit.skew.skew_ppm / 1e6;
+                fit.skew.offset_samples += travel_samples * ratio;
+            }
+        }
+        let localized = localize_session(
+            &harness.report,
+            harness.raw_root.path(),
+            harness.output.path(),
+            &harness.fits,
+        );
+        assert_eq!(localized.mode, LocalizationMode::EmitterReferenced);
+        for row in &localized.ranges {
+            let cell = row
+                .cells
+                .iter()
+                .find(|cell| cell.microphone_id == "mic-1")
+                .expect("mic-1 cell");
+            let expected = harness.golden.expected_ranges_m[&format!("{}/mic-1", row.source_id)];
+            let distance = cell.distance_m.unwrap_or(f64::NAN);
+            assert!(
+                (distance - expected).abs() < 0.01,
+                "{}: got {distance}, want {expected}",
+                row.source_id
+            );
+        }
+    }
+
+    #[test]
+    fn emitter_anchor_check_scales_survey_to_raw_clock() {
+        // Measured emitter travel is in raw mic-clock samples (ratio x
+        // stimulus samples); the survey converts to stimulus samples.
+        // Comparing them unscaled fabricates (ratio - 1) * surveyed of
+        // disagreement — ~1.5 samples at 4000 ppm over these paths,
+        // past the 1-sample tolerance (Wolfram check 15). Fabricate
+        // fits that follow the raw-clock model exactly
+        // (measured == ratio * surveyed) at 4000 ppm: an exact survey
+        // must not warn. (A synthesized 4000 ppm take cannot isolate
+        // this term: template-correlation bias dominates it.)
+        let harness = harness(HarnessMode::Anchor);
+        let report = &harness.report;
+        let session = report.plan.clone().validate().unwrap();
+        let stimulus = prepare_capture_stimulus(&session).unwrap();
+        let layout = &report.stimulus;
+        let sweep =
+            &stimulus.samples[layout.sweep_offset..layout.sweep_offset + layout.sweep_samples];
+        let groups = capture_groups(report);
+        let group = &groups[0];
+        let loopback =
+            group_loopback_arrival(report, harness.raw_root.path(), group, &harness.fits, sweep)
+                .unwrap();
+        let emitter = report.plan.timing_reference.as_ref().unwrap();
+        let rate = f64::from(report.plan.sample_rate_hz);
+        let ratio = 1.0 + 4_000.0 / 1e6;
+        let electrical = loopback.arrival.direct_samples - ratio * layout.sweep_offset as f64;
+        let mut fits = harness.fits.clone();
+        let mut arrivals = BTreeMap::new();
+        for &take_index in &group.take_indices {
+            let take = &report.takes[take_index];
+            let mic = report
+                .plan
+                .microphones
+                .iter()
+                .find(|mic| mic.id == take.raw.microphone_id)
+                .unwrap();
+            let surveyed = distance_meter(mic.position_m.unwrap(), emitter.position_m)
+                / emitter.sound_speed_m_s
+                * rate;
+            let fit = fits[take_index].as_mut().unwrap();
+            fit.skew.skew_ppm = 4_000.0;
+            fit.first.offset_samples =
+                electrical + (ratio - 1.0) * layout.start_chirp_offset as f64 + ratio * surveyed;
+            arrivals.insert(
+                take_index,
+                Ok(SweepArrival {
+                    direct_samples: 0.0,
+                    confidence_db: 40.0,
+                    sigma_samples: 0.1,
+                    band_hz: (20.0, 20_000.0),
+                }),
+            );
+        }
+        assert_eq!(
+            emitter_anchor_check(report, group, &loopback, &fits, &arrivals),
+            None,
+            "exact survey must not warn at high skew"
+        );
+    }
+
+    #[test]
+    fn combined_arrival_evidence_comes_from_one_real_repeat() {
+        // Difference of medians is not the median of differences
+        // (Wolfram check 14): pairing median arrival 2000 with median
+        // reference 1950 claims a 50-sample propagation beside a
+        // 100-sample median distance. The published pair must be one
+        // real repeat's evidence, consistent with the median distance.
+        let meters_per_sample = 343.0 / 48_000.0;
+        let cell = |arrival: f64, reference: f64| RangeCell {
+            microphone_id: "mic".into(),
+            distance_m: Some((arrival - reference) * meters_per_sample),
+            sigma_m: Some(0.001),
+            arrival_samples: Some(arrival),
+            reference_arrival_samples: Some(reference),
+            tdoa_samples_vs_first: None,
+            tdoa_sigma_samples: None,
+            band: Some("sweep_20_20000".into()),
+            confidence_db: Some(40.0),
+            reason: None,
+        };
+        let cells = [
+            cell(1_000.0, 900.0),
+            cell(2_000.0, 1_950.0),
+            cell(3_000.0, 2_800.0),
+        ];
+        let combined = combine_mic_cells("mic", &cells.iter().collect::<Vec<_>>());
+        let propagation =
+            combined.arrival_samples.unwrap() - combined.reference_arrival_samples.unwrap();
+        assert!(
+            (propagation - 100.0).abs() < 1e-9,
+            "evidence pair implies {propagation} samples, median distance implies 100"
+        );
+        assert!((combined.distance_m.unwrap() - 100.0 * meters_per_sample).abs() < 1e-12);
     }
 
     /// Plan with controlled microphone geometry and one source, for

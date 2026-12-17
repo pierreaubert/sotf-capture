@@ -189,13 +189,25 @@ pub fn actionable_capture_error(context: &str, err: &dyn std::fmt::Display) -> S
     }
 }
 
+/// Standard fade applied at both ends of a prepared stimulus.
+const PREPARE_FADE_MS: f32 = 20.0;
+/// Standard silence padding added before and after a prepared stimulus.
+const PREPARE_PADDING_MS: f32 = 250.0;
+
 /// Prepare a signal for playback with fades and padding
 #[must_use]
 pub fn prepare_signal(signal: Vec<f32>, sample_rate: u32) -> Vec<f32> {
-    const FADE_MS: f32 = 20.0;
-    const PADDING_MS: f32 = 250.0;
+    prepare_signal_for_playback(signal, sample_rate, PREPARE_FADE_MS, PREPARE_PADDING_MS)
+}
 
-    prepare_signal_for_playback(signal, sample_rate, FADE_MS, PADDING_MS)
+/// Prepare a signal for playback with padding but no fades.
+///
+/// The Dirac generator stores its only nonzero sample at index 0, exactly
+/// where the Hann fade-in is 0, so the standard preparation would erase the
+/// impulse entirely and play silence (Wolfram check 10).
+#[must_use]
+pub fn prepare_signal_without_fade(signal: Vec<f32>, sample_rate: u32) -> Vec<f32> {
+    prepare_signal_for_playback(signal, sample_rate, 0.0, PREPARE_PADDING_MS)
 }
 
 /// Parse comma-separated channel list (0-based indices)

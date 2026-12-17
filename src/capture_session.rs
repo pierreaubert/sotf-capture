@@ -751,10 +751,10 @@ impl ValidatedCaptureSession {
 
 /// Nominal sweep seconds including bass weighting, if any.
 ///
-/// Mirrors the octave-scaled generator's timing law (full dwell below
-/// 100 Hz, half to 1 kHz, quarter above, floored at the nominal duration)
-/// so validation prices the played span without generating audio. Unclamped
-/// start frequencies only widen the bound, never narrow it.
+/// Mirrors the octave-scaled generator's timing law (clamped to >= 1 Hz
+/// start and >= start * 1.001 end; full dwell below 100 Hz, half to 1 kHz,
+/// quarter above, floored at the nominal duration) so validation prices the
+/// played span without generating audio.
 pub(crate) fn octave_weighted_sweep_seconds(
     start_hz: f64,
     end_hz: f64,
@@ -767,9 +767,15 @@ pub(crate) fn octave_weighted_sweep_seconds(
     let zone = |lo: f64, hi: f64| {
         if hi > lo { (hi / lo).log2() } else { 0.0 }
     };
-    let weighted = zone(start_hz, 100.0f64.min(end_hz)) * bass
-        + zone(100.0f64.max(start_hz), 1000.0f64.min(end_hz)) * bass * 0.5
-        + zone(1000.0f64.max(start_hz), end_hz) * bass * 0.25;
+    // Mirror gen_log_sweep_octave_scaled: it clamps its start to >= 1 Hz
+    // and its end to >= start * 1.001, so a sub-1 Hz start never sweeps
+    // the octave below 1 Hz. Using the raw start overstates the span by
+    // bass * log2(1 / start) seconds (Wolfram check 9).
+    let low = start_hz.max(1.0);
+    let high = end_hz.max(low * 1.001);
+    let weighted = zone(low, 100.0f64.min(high)) * bass
+        + zone(100.0f64.max(low), 1000.0f64.min(high)) * bass * 0.5
+        + zone(1000.0f64.max(low), high) * bass * 0.25;
     weighted.max(nominal_secs)
 }
 

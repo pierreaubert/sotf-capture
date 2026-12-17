@@ -114,12 +114,24 @@ pub struct RecordingResult {
     /// NaN denotes an unavailable bin; JSON encodes these gaps as null.
     #[serde(default, with = "sparse_series")]
     pub thd_percent: Option<Vec<f32>>,
+    /// NaN denotes an unavailable bin; JSON encodes these gaps as null.
+    #[serde(default, with = "sparse_nested_series")]
     pub harmonic_distortion_db: Option<Vec<Vec<f32>>>,
     /// Per-bin THD level in dB relative to fundamental (`10 log10(sum_k |Hk|^2 / |H1|^2)` over the available harmonic curves, §5.5).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// NaN denotes an unavailable bin; JSON encodes these gaps as null.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "sparse_series_f64"
+    )]
     pub thd_db: Option<Vec<f64>>,
     /// Optional two-level compression probe delta in dB (`(L_85 - L_75) - 10.0 <= 0`, §5.5).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// NaN denotes an unavailable bin; JSON encodes these gaps as null.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "sparse_series_f64"
+    )]
     pub compression_db: Option<Vec<f64>>,
     #[serde(default, with = "sparse_series")]
     pub excess_group_delay_ms: Option<Vec<f32>>,
@@ -129,6 +141,7 @@ pub struct RecordingResult {
     pub clarity_c50_db: Option<Vec<f32>>,
     #[serde(default, with = "sparse_series")]
     pub clarity_c80_db: Option<Vec<f32>>,
+    #[serde(default, with = "sparse_nested_series")]
     pub spectrogram_db: Option<Vec<Vec<f32>>>,
     /// Per-take quality verdict from the engine. `None` for results captured
     /// before quality gating, older sessions, or sessions without matching
@@ -171,6 +184,88 @@ mod sparse_series {
                 values
                     .into_iter()
                     .map(|value| value.unwrap_or(f32::NAN))
+                    .collect()
+            }),
+        )
+    }
+}
+
+mod sparse_series_f64 {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[expect(
+        clippy::ref_option,
+        reason = "Serde's field serializer receives a reference to the complete Option field."
+    )]
+    pub fn serialize<S: Serializer>(
+        series: &Option<Vec<f64>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        series
+            .as_ref()
+            .map(|values| {
+                values
+                    .iter()
+                    .map(|value| value.is_finite().then_some(*value))
+                    .collect::<Vec<_>>()
+            })
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Vec<f64>>, D::Error> {
+        Ok(
+            Option::<Vec<Option<f64>>>::deserialize(deserializer)?.map(|values| {
+                values
+                    .into_iter()
+                    .map(|value| value.unwrap_or(f64::NAN))
+                    .collect()
+            }),
+        )
+    }
+}
+
+mod sparse_nested_series {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[expect(
+        clippy::ref_option,
+        reason = "Serde's field serializer receives a reference to the complete Option field."
+    )]
+    pub fn serialize<S: Serializer>(
+        series: &Option<Vec<Vec<f32>>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        series
+            .as_ref()
+            .map(|curves| {
+                curves
+                    .iter()
+                    .map(|values| {
+                        values
+                            .iter()
+                            .map(|value| value.is_finite().then_some(*value))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Vec<Vec<f32>>>, D::Error> {
+        Ok(
+            Option::<Vec<Vec<Option<f32>>>>::deserialize(deserializer)?.map(|curves| {
+                curves
+                    .into_iter()
+                    .map(|values| {
+                        values
+                            .into_iter()
+                            .map(|value| value.unwrap_or(f32::NAN))
+                            .collect()
+                    })
                     .collect()
             }),
         )
@@ -241,21 +336,26 @@ impl RecordingResult {
         {
             let out: Vec<f64> = (0..harmonics[0].len())
                 .map(|bin| {
+                    // A missing fundamental or a bin with no measured
+                    // harmonic is unknown, not a pristine -120 dB: -120 dB
+                    // is a valid measurement (see the compression rule
+                    // below), so gaps stay NaN like every sibling series.
                     let fundamental_db = magnitude_db[bin];
                     if !fundamental_db.is_finite() {
-                        return -120.0;
+                        return f64::NAN;
                     }
-                    let harmonic_power: f64 = harmonics
-                        .iter()
-                        .map(|curve| {
-                            let level_db = curve[bin];
-                            if level_db.is_finite() {
-                                10.0_f64.powf(f64::from(level_db) / 10.0)
-                            } else {
-                                0.0
-                            }
-                        })
-                        .sum();
+                    let mut harmonic_power = 0.0_f64;
+                    let mut measured = false;
+                    for curve in harmonics {
+                        let level_db = curve[bin];
+                        if level_db.is_finite() {
+                            harmonic_power += 10.0_f64.powf(f64::from(level_db) / 10.0);
+                            measured = true;
+                        }
+                    }
+                    if !measured {
+                        return f64::NAN;
+                    }
                     let fundamental_power = 10.0_f64.powf(f64::from(fundamental_db) / 10.0);
                     10.0 * (harmonic_power / fundamental_power).max(1e-12).log10()
                 })
@@ -263,7 +363,9 @@ impl RecordingResult {
             return Some(out);
         }
         let pct = thd_percent?;
-        if pct.is_empty() || pct.iter().all(|v| !v.is_finite()) {
+        // Mirror the harmonics path: a percent series that does not sit
+        // on the fundamental's frequency grid cannot be zipped by bin.
+        if pct.len() != magnitude_db.len() || pct.iter().all(|v| !(v.is_finite() && *v >= 0.0)) {
             return None;
         }
         Some(
@@ -272,7 +374,7 @@ impl RecordingResult {
                     if v.is_finite() && v >= 0.0 {
                         20.0 * (f64::from(v) / 100.0).max(1e-6).log10()
                     } else {
-                        -120.0
+                        f64::NAN
                     }
                 })
                 .collect(),

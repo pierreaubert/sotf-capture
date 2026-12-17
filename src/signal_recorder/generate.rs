@@ -1,5 +1,5 @@
 use super::build::build_octave_sweep_with_silence;
-use super::misc::prepare_signal;
+use super::misc::{prepare_signal, prepare_signal_without_fade};
 use super::signal_params::validate_signal_params;
 use super::signal_type::SignalType;
 use super::types::SignalParams;
@@ -11,7 +11,8 @@ use std::path::PathBuf;
 
 /// One-stop measurement stimulus preparation: validate the parameters,
 /// generate the raw signal, and apply the standard 20 ms fades + 250 ms
-/// pre/post silence padding ([`prepare_signal`]).
+/// pre/post silence padding ([`prepare_signal`]), skipping fades for
+/// [`SignalType::Dirac`] so the impulse at sample 0 is preserved.
 ///
 /// CLI/TUI/GPUI should all route through this single entry point so every
 /// frontend gets identical validation (Nyquist, start < end, amplitude
@@ -34,7 +35,13 @@ pub fn prepare_measurement_signal(
 ) -> Result<Vec<f32>, String> {
     validate_signal_params(signal_type, params, duration, sample_rate)?;
     let signal = generate_signal(signal_type, params, duration, sample_rate)?;
-    Ok(prepare_signal(signal, sample_rate))
+    // A Dirac impulse sits at sample 0, where the standard Hann fade-in
+    // is exactly zero; fading it would play pure silence.
+    if signal_type == SignalType::Dirac {
+        Ok(prepare_signal_without_fade(signal, sample_rate))
+    } else {
+        Ok(prepare_signal(signal, sample_rate))
+    }
 }
 
 /// Generate a signal based on parameters

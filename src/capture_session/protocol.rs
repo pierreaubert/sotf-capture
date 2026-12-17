@@ -83,8 +83,8 @@ pub fn prepare_capture_stimulus(
     apply_fade_in(&mut chirp, chirp_fade);
     apply_fade_out(&mut chirp, chirp_fade);
     let sweep_fade_in_secs = (0.5 / plan.sweep.start_hz.max(1.0)).max(0.005);
-    let sweep_fade_in = ((f64::from(rate) * sweep_fade_in_secs).round() as usize)
-        .min(sweep.len() / 8);
+    let sweep_fade_in =
+        ((f64::from(rate) * sweep_fade_in_secs).round() as usize).min(sweep.len() / 8);
     let sweep_fade_out = chirp_fade.min(sweep.len() / 8);
     apply_fade_in(&mut sweep, sweep_fade_in);
     apply_fade_out(&mut sweep, sweep_fade_out);
@@ -183,5 +183,28 @@ mod tests {
             plan.sample_rate_hz as usize * 2
         );
         assert_eq!(weighted.samples.len(), weighted.layout.total_samples);
+    }
+
+    #[test]
+    fn bass_weighting_below_1hz_matches_generator_clamp() {
+        use crate::capture_session::octave_weighted_sweep_seconds;
+
+        // gen_log_sweep_octave_scaled clamps its start to >= 1 Hz, so the
+        // 0.5-1 Hz octave is never swept. The duration predictor must use
+        // the same clamped start or it overstates the span by exactly
+        // bass * log2(1 / start) seconds.
+        let mut plan: CaptureSessionPlan =
+            serde_json::from_str(include_str!("../../tests/fixtures/capture-session.json"))
+                .unwrap();
+        plan.sweep.start_hz = 0.5;
+        plan.sweep.duration_secs = 2.0;
+        plan.sweep.bass_octave_duration_s = Some(3.0);
+        let weighted = prepare_capture_stimulus(&plan.clone().validate().unwrap()).unwrap();
+        let expected = octave_weighted_sweep_seconds(0.5, 20000.0, Some(3.0), 2.0);
+        let actual = weighted.layout.sweep_samples as f64 / f64::from(plan.sample_rate_hz);
+        assert!(
+            (actual - expected).abs() < 2.0 / f64::from(plan.sample_rate_hz),
+            "predicted {expected} s, generated {actual} s"
+        );
     }
 }

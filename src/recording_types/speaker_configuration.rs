@@ -132,6 +132,10 @@ impl SpeakerConfiguration {
             6 => SpeakerConfiguration::Surround51,
             8 => SpeakerConfiguration::Surround71,
             10 => SpeakerConfiguration::Surround91,
+            // 7.1.4 and 9.1.2 both have 12 channels; like the equally
+            // ambiguous 8/10 arms, resolve to a preset with the right
+            // count instead of collapsing to Custom (2 channels).
+            12 => SpeakerConfiguration::Immersive714,
             14 => SpeakerConfiguration::Immersive914,
             16 => SpeakerConfiguration::Immersive916,
             _ => SpeakerConfiguration::Custom,

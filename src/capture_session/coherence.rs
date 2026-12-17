@@ -143,8 +143,10 @@ pub(super) fn deconvolved_ir_coherence(
         p_dist.push(noncausal_buf[bin].norm_sqr() * length_ratio);
     }
 
-    // Light local smoothing via prefix sums (half-width = max(4, 1/24-octave))
-    // suppresses single-bin Rayleigh variance without blurring narrow modes.
+    // Light local smoothing via prefix sums (half-width 3% of the bin
+    // index, clamped to [4, 64] bins — a full width of about 1/12
+    // octave where the clamp does not dominate) suppresses single-bin
+    // Rayleigh variance without blurring narrow modes.
     let mut prefix_c = Vec::with_capacity(bins + 1);
     let mut prefix_d = Vec::with_capacity(bins + 1);
     prefix_c.push(0.0);
@@ -164,21 +166,32 @@ pub(super) fn deconvolved_ir_coherence(
     // strictly increasing frequencies across [low_hz, high_hz].
     let span = end_bin - start_bin + 1;
     let stride = (span / 2048).max(1);
-    let mut grid = Vec::with_capacity(span / stride + 1);
-    let mut bin = start_bin;
-    while bin <= end_bin {
+    let mut grid = Vec::with_capacity(span / stride + 2);
+    let gamma_at = |bin: usize| {
         let half_width = ((bin as f64 * 0.03).round() as usize).clamp(4, 64);
         let lo = bin.saturating_sub(half_width).max(start_bin);
         let hi = (bin + half_width).min(end_bin);
         let c = prefix_c[hi + 1] - prefix_c[lo];
         let d = prefix_d[hi + 1] - prefix_d[lo];
-        let gamma = if c > 0.0 {
+        if c > 0.0 {
             ((c - d).max(0.0) / c).clamp(0.0, 1.0)
         } else {
             0.0
-        };
-        grid.push((bin as f64 * bin_hz, gamma));
+        }
+    };
+    let mut bin = start_bin;
+    while bin <= end_bin {
+        grid.push((bin as f64 * bin_hz, gamma_at(bin)));
         bin += stride;
+    }
+    // The stride steps from start_bin, so it lands on end_bin only when
+    // the span divides evenly; force-emit the top bin (as the phase CSV
+    // does) so the grid really spans [low_hz, high_hz].
+    if grid
+        .last()
+        .is_some_and(|&(freq, _)| freq < end_bin as f64 * bin_hz)
+    {
+        grid.push((end_bin as f64 * bin_hz, gamma_at(end_bin)));
     }
     Ok(grid)
 }
@@ -284,13 +297,32 @@ mod tests {
     }
 
     #[test]
+    fn deconvolved_grid_reaches_high_hz() {
+        // The stride decimation steps from start_bin and used to stop
+        // short of end_bin (86 bins / ~8 Hz short at these parameters),
+        // despite claiming coverage across [low_hz, high_hz]; the phase
+        // CSV force-emits its top bin and the grids disagreed.
+        let mut ir = vec![0.0_f64; 524_288];
+        ir[37] = 1.0;
+        let grid = deconvolved_ir_coherence(&ir, 4_096, 48_000, 20.0, 20_000.0).unwrap();
+        let bin_hz = 48_000.0_f64 / 524_288.0;
+        let end_bin = (20_000.0 / bin_hz).floor();
+        let last = grid.last().expect("grid nonempty").0;
+        assert!(
+            (last - end_bin * bin_hz).abs() <= bin_hz / 2.0,
+            "last grid frequency {last} Hz, want {} Hz",
+            end_bin * bin_hz
+        );
+    }
+
+    #[test]
     fn deconvolved_ir_coherence_distinguishes_clean_noisy_and_uncorrelated() {
         let n = 16_384;
         let causal_len = 4_096;
         let mut clean = vec![0.0_f64; n];
         clean[37] = 1.0;
-        let clean_grid = deconvolved_ir_coherence(&clean, causal_len, 48_000, 100.0, 10_000.0)
-            .unwrap();
+        let clean_grid =
+            deconvolved_ir_coherence(&clean, causal_len, 48_000, 100.0, 10_000.0).unwrap();
         assert!(mean_coherence(&clean_grid) > 0.999);
 
         let raw_noise = noise(n, 42);

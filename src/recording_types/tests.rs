@@ -466,3 +466,113 @@ fn compression_non_finite_bin_is_nan_not_perfect_linearity() {
         .expect("compression computed");
     assert!(comp[0].is_nan(), "got {}", comp[0]);
 }
+
+#[test]
+fn thd_missing_bins_are_gaps_not_pristine_minus_120() {
+    use super::RecordingResult;
+    // -120 dB is a valid THD measurement, so bins with no measured
+    // fundamental, no measured harmonic, or a missing percent value
+    // must stay NaN gaps exactly like the sibling sparse series; the
+    // old code fabricated -120 dB (0.0001 % THD) for all three.
+    let no_harmonic =
+        RecordingResult::compute_thd_db_series(&[0.0_f32], None, Some(&[vec![f32::NAN]]))
+            .expect("thd computed");
+    assert!(no_harmonic[0].is_nan(), "got {}", no_harmonic[0]);
+    let no_fundamental =
+        RecordingResult::compute_thd_db_series(&[f32::NAN], None, Some(&[vec![-40.0_f32]]))
+            .expect("thd computed");
+    assert!(no_fundamental[0].is_nan(), "got {}", no_fundamental[0]);
+    let no_percent =
+        RecordingResult::compute_thd_db_series(&[0.0_f32, 0.0], Some(&[10.0_f32, f32::NAN]), None)
+            .expect("thd computed");
+    assert!(
+        (no_percent[0] - (-20.0)).abs() < 1e-9,
+        "got {}",
+        no_percent[0]
+    );
+    assert!(no_percent[1].is_nan(), "got {}", no_percent[1]);
+}
+
+#[test]
+fn thd_percent_series_must_match_fundamental_grid() {
+    use super::RecordingResult;
+    // The harmonics path already refuses mismatched grids; the percent
+    // fallback stored a length-1 series beside a length-2 fundamental.
+    assert!(
+        RecordingResult::compute_thd_db_series(&[0.0_f32, 0.0], Some(&[10.0_f32]), None).is_none()
+    );
+    // All-negative percent values carry no usable bins and must return None.
+    assert!(
+        RecordingResult::compute_thd_db_series(&[0.0_f32, 0.0], Some(&[-1.0_f32, -2.0]), None)
+            .is_none()
+    );
+}
+
+#[test]
+fn sparse_f64_and_harmonic_gaps_survive_json_round_trip() {
+    use super::RecordingResult;
+    // serde_json writes NaN as null, and reading null back into f64
+    // fails: without the sparse adapters one missing compression bin
+    // (which compute_two_level_compression_db deliberately produces)
+    // made the whole RecordingResult un-deserializable.
+    let rec = RecordingResult {
+        thd_db: Some(vec![-20.0, f64::NAN]),
+        compression_db: RecordingResult::compute_two_level_compression_db(
+            &[75.0, 75.0],
+            &[85.0, f32::NAN],
+            10.0,
+        ),
+        harmonic_distortion_db: Some(vec![vec![-40.0_f32, f32::NAN]]),
+        spectrogram_db: Some(vec![vec![-60.0_f32, f32::NEG_INFINITY]]),
+        ..Default::default()
+    };
+    let json = serde_json::to_string(&rec).unwrap();
+    assert!(json.contains("null"), "gaps encode as null: {json}");
+    let restored: RecordingResult = serde_json::from_str(&json).unwrap();
+    assert_eq!(restored.thd_db.as_ref().unwrap()[0], -20.0);
+    assert!(restored.thd_db.as_ref().unwrap()[1].is_nan());
+    assert_eq!(restored.compression_db.as_ref().unwrap()[0], 0.0);
+    assert!(restored.compression_db.as_ref().unwrap()[1].is_nan());
+    assert_eq!(
+        restored.harmonic_distortion_db.as_ref().unwrap()[0][0],
+        -40.0
+    );
+    assert!(restored.harmonic_distortion_db.as_ref().unwrap()[0][1].is_nan());
+    assert_eq!(restored.spectrogram_db.as_ref().unwrap()[0][0], -60.0);
+    assert!(restored.spectrogram_db.as_ref().unwrap()[0][1].is_nan());
+}
+
+#[test]
+fn speaker_configuration_channel_counts_round_trip_for_every_preset() {
+    use super::speaker_configuration::SpeakerConfiguration;
+    // Ambiguous counts (8, 10, 12) may resolve to any preset, but a
+    // preset with the same count: 12 used to fall through to Custom
+    // and report 2 channels, silently losing 10.
+    for config in SpeakerConfiguration::all() {
+        assert_eq!(
+            SpeakerConfiguration::from_channel_count(config.channel_count()).channel_count(),
+            config.channel_count(),
+            "preset {config:?}"
+        );
+    }
+}
+
+#[test]
+fn total_interface_channels_is_the_stream_width() {
+    use super::channel_mapping::ChannelMapping;
+    use super::playback_device_config::PlaybackDeviceConfig;
+    // interface_channels are physical output indices: [0] and [3]
+    // need a 4-wide stream, not a 2-wide one (the summed count).
+    let mut config = PlaybackDeviceConfig {
+        channel_mappings: vec![
+            ChannelMapping::single(0, "L"),
+            ChannelMapping::single(3, "R"),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(config.total_interface_channels(), 4);
+    config.sync_channel_count();
+    assert_eq!(config.num_channels, 4);
+    config.channel_mappings.clear();
+    assert_eq!(config.total_interface_channels(), 0);
+}

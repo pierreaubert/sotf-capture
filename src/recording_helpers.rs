@@ -248,9 +248,12 @@ pub fn effective_acquisition_config(
             config.high_frequency_hz = Some(*end_freq);
             // Mirror gen_synchronized_log_sweep_info exactly: it uses
             // the raw start frequency, so clamping f1 to >= 1 Hz here
-            // miscounted generated frames below 1 Hz by over 2x.
+            // miscounted generated frames below 1 Hz by over 2x. It also
+            // uses the raw end frequency: clamping f2 to f1 * 1.001
+            // changes the Novak integer k for spans below 0.1%
+            // (Wolfram check 8).
             let f1 = f64::from(*start_freq);
-            let f2 = f64::from(*end_freq).max(f1 * 1.001);
+            let f2 = f64::from(*end_freq);
             let ln_ratio = (f2 / f1).ln();
             let l_approx = f64::from(requested_signal_duration_secs) / ln_ratio;
             let k = (f1 * l_approx).round().max(1.0);
@@ -270,8 +273,6 @@ pub fn effective_acquisition_config(
         ) => {
             config.duration_control_applies = false;
             config.amplitude_peak = Some(*amp);
-            config.low_frequency_hz = Some(*start_freq);
-            config.high_frequency_hz = Some(*end_freq);
             let bass_duration = bass_octave_duration_s.clamp(1.0, 10.0);
             let pre_silence = pre_silence_s.max(0.0);
             let post_silence = post_silence_s.max(0.0);
@@ -280,9 +281,14 @@ pub fn effective_acquisition_config(
             config.post_silence_secs = Some(post_silence);
 
             // Keep these boundaries and rate ratios aligned with
-            // `gen_log_sweep_octave_scaled` in math-audio.
+            // `gen_log_sweep_octave_scaled` in math-audio: it clamps its
+            // start to >= 1 Hz and its end to >= start * 1.001, so report
+            // the frequencies actually played (never an inverted range for
+            // sub-1 Hz sweeps).
             let low = f64::from(*start_freq).max(1.0);
             let high = f64::from(*end_freq).max(low * 1.001);
+            config.low_frequency_hz = Some(low as f32);
+            config.high_frequency_hz = Some(high as f32);
             let bass_rate = f64::from(bass_duration);
             let bass_octaves = octave_span(low, 100.0_f64.min(high));
             let mid_octaves = octave_span(100.0_f64.max(low), 1_000.0_f64.min(high));
@@ -342,6 +348,15 @@ pub fn effective_acquisition_config(
             ));
         }
     };
+    // A fixed-duration generator rounds a sub-sample duration to zero
+    // frames and generate_signal rejects it; the predictor must not
+    // describe half a second of pure padding as a valid capture.
+    if config.generated_frames == 0 {
+        return Err(format!(
+            "signal type {signal_type:?} generates no samples \
+             (duration {requested_signal_duration_secs} s at {sample_rate_hz} Hz)"
+        ));
+    }
     config.generated_duration_secs = config.generated_frames as f32 / sample_rate_hz as f32;
     config.playback_frames = config
         .generated_frames
@@ -698,6 +713,17 @@ pub fn enrich_results_from_take_csvs_in(
         let Some(result) = recording.result.as_mut() else {
             continue;
         };
+        // thd_db derives from series already on the result, no CSV
+        // needed: older sessions carrying thd_percent but predating the
+        // thd_db field must recover it even when every CSV series is
+        // already present (the early continue below) or no CSV exists.
+        if result.thd_db.is_none() {
+            result.thd_db = RecordingResult::compute_thd_db_series(
+                &result.magnitude_db,
+                result.thd_percent.as_deref(),
+                result.harmonic_distortion_db.as_deref(),
+            );
+        }
         if result.thd_percent.is_some()
             && result.rt60_ms.is_some()
             && result.clarity_c50_db.is_some()
@@ -778,7 +804,7 @@ pub fn enrich_results_from_take_csvs_in(
 
 /// Restore each source's stimulus snapshot from an exact-session sidecar.
 ///
-/// Sources missing from the sidecar retain unknown acquisition settings.
+/// Sources missing from the sidecar keep their existing acquisition settings.
 pub fn restore_recording_stimuli_from_sidecar(
     recordings: &mut [ChannelRecording],
     speaker_names_by_channel: &[String],
@@ -786,11 +812,15 @@ pub fn restore_recording_stimuli_from_sidecar(
 ) {
     let source_recordings = recording_source_recordings(recordings, speaker_names_by_channel);
     for (source, index) in source_recordings {
-        if let Some(result) = recordings
-            .get_mut(index)
-            .and_then(|recording| recording.result.as_mut())
+        // Only overwrite when the sidecar knows this source: the result
+        // may already carry a stimulus_config loaded from session JSON,
+        // and a sidecar that predates it must not wipe it back to None.
+        if let Some(config) = sidecar.stimulus_for(&source)
+            && let Some(result) = recordings
+                .get_mut(index)
+                .and_then(|recording| recording.result.as_mut())
         {
-            result.stimulus_config = sidecar.stimulus_for(&source).cloned();
+            result.stimulus_config = Some(config.clone());
         }
     }
 }
@@ -2116,6 +2146,117 @@ mod tests {
     }
 
     #[test]
+    fn synchronized_sweep_generated_frames_match_generator_for_narrow_span() {
+        // The generator uses the raw end frequency in the Novak
+        // integer-k construction; clamping f2 to f1 * 1.001 in the
+        // mirror changed k from 9999 to 1000 here and reported 47976
+        // frames for a sweep that actually generates 48001
+        // (Wolfram check 8).
+        let params = SignalParams::SynchronizedSweep {
+            start_freq: 1.0,
+            end_freq: 1.0001,
+            amp: 0.5,
+        };
+        let config =
+            effective_acquisition_config(SignalType::SynchronizedSweep, &params, 1.0, 48_000)
+                .unwrap();
+        let generated = crate::signal_recorder::generate_signal(
+            SignalType::SynchronizedSweep,
+            &params,
+            1.0,
+            48_000,
+        )
+        .unwrap();
+        assert_eq!(generated.len(), 48_001);
+        assert_eq!(config.generated_frames, generated.len());
+    }
+
+    #[test]
+    fn octave_sweep_below_1hz_reports_the_played_start_frequency() {
+        // The generator clamps its start to >= 1 Hz (the generated
+        // signal is identical to a 1 Hz start), so the effective
+        // config must report 1 Hz, not the requested 0.5 Hz.
+        let params = SignalParams::OctaveSweep {
+            start_freq: 0.5,
+            end_freq: 20_000.0,
+            amp: 0.5,
+            bass_octave_duration_s: 3.0,
+            pre_silence_s: 0.0,
+            post_silence_s: 0.0,
+        };
+        let config = effective_acquisition_config(SignalType::Sweep, &params, 2.0, 48_000).unwrap();
+        assert_eq!(config.low_frequency_hz, Some(1.0));
+        let generated_low =
+            crate::signal_recorder::generate_signal(SignalType::Sweep, &params, 2.0, 48_000)
+                .unwrap();
+        let SignalParams::OctaveSweep {
+            end_freq,
+            amp,
+            bass_octave_duration_s,
+            pre_silence_s,
+            post_silence_s,
+            ..
+        } = params
+        else {
+            unreachable!("octave sweep params")
+        };
+        let at_one_hz = SignalParams::OctaveSweep {
+            start_freq: 1.0,
+            end_freq,
+            amp,
+            bass_octave_duration_s,
+            pre_silence_s,
+            post_silence_s,
+        };
+        assert_eq!(
+            generated_low,
+            crate::signal_recorder::generate_signal(SignalType::Sweep, &at_one_hz, 2.0, 48_000)
+                .unwrap()
+        );
+
+        // When both endpoints sit below 1 Hz, the generator also clamps
+        // end to >= start * 1.001 so the reported range never inverts.
+        let sub_1hz = SignalParams::OctaveSweep {
+            start_freq: 0.5,
+            end_freq: 0.8,
+            amp: 0.5,
+            bass_octave_duration_s: 3.0,
+            pre_silence_s: 0.0,
+            post_silence_s: 0.0,
+        };
+        let sub_cfg =
+            effective_acquisition_config(SignalType::Sweep, &sub_1hz, 2.0, 48_000).unwrap();
+        assert_eq!(sub_cfg.low_frequency_hz, Some(1.0));
+        assert_eq!(sub_cfg.high_frequency_hz, Some(1.001));
+        assert!(sub_cfg.low_frequency_hz < sub_cfg.high_frequency_hz);
+        let generated_sub =
+            crate::signal_recorder::generate_signal(SignalType::Sweep, &sub_1hz, 2.0, 48_000)
+                .unwrap();
+        assert_eq!(sub_cfg.generated_frames, generated_sub.len());
+    }
+
+    #[test]
+    fn effective_config_rejects_zero_frame_stimulus() {
+        // round(1e-6 s * 48 kHz) = 0 generated frames: the generator
+        // rejects this, so the predictor must not report Ok with a
+        // playback made of padding alone.
+        let params = SignalParams::Tone {
+            freq: 1000.0,
+            amp: 0.5,
+        };
+        assert!(effective_acquisition_config(SignalType::Tone, &params, 1e-6, 48_000).is_err());
+        assert!(
+            crate::signal_recorder::prepare_measurement_signal(
+                SignalType::Tone,
+                &params,
+                1e-6,
+                48_000,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     #[expect(
         clippy::too_many_lines,
         reason = "This end-to-end fixture keeps setup, execution, and artifact assertions together."
@@ -2274,6 +2415,73 @@ mod tests {
             imported_again[2].result.as_ref().unwrap().stimulus_config,
             Some(retaken_left_config)
         );
+    }
+
+    #[test]
+    fn restore_stimuli_preserves_configs_the_sidecar_does_not_know() {
+        // stimulus_config also round-trips through session JSON, so a
+        // loaded result can already carry one; restoring from a sidecar
+        // with no entry for that source must not wipe it back to None.
+        let config = effective_acquisition_config(
+            SignalType::Sweep,
+            &SignalParams::Sweep {
+                start_freq: 20.0,
+                end_freq: 20_000.0,
+                amp: 0.5,
+            },
+            2.0,
+            48_000,
+        )
+        .unwrap();
+        let mut take = ChannelRecording::new(0, "L".into());
+        take.state = ChannelRecordingState::Done;
+        take.result = Some(RecordingResult {
+            wav_path: Some("L.wav".into()),
+            stimulus_config: Some(config.clone()),
+            ..Default::default()
+        });
+        let mut recordings = vec![take];
+        let sidecar = RecordingQualitySidecar {
+            version: RECORDING_QUALITY_SIDECAR_VERSION,
+            session_sha256: String::new(),
+            session_modified_unix_nanos: 0,
+            entries: Vec::new(),
+            stimuli: Vec::new(),
+        };
+        restore_recording_stimuli_from_sidecar(&mut recordings, &["L".into()], &sidecar);
+        assert_eq!(
+            recordings[0].result.as_ref().unwrap().stimulus_config,
+            Some(config)
+        );
+    }
+
+    #[test]
+    fn enrich_recovers_thd_db_without_a_csv() {
+        // A complete older result (every CSV series present, thd_db
+        // predating the field) hit the early continue and never reached
+        // the thd_db recomputation, which needs no CSV at all.
+        let mut take = ChannelRecording::new(0, "L".into());
+        take.result = Some(RecordingResult {
+            frequencies: vec![100.0, 1000.0],
+            magnitude_db: vec![0.0, 0.0],
+            thd_percent: Some(vec![10.0, 1.0]),
+            rt60_ms: Some(vec![300.0, 300.0]),
+            clarity_c50_db: Some(vec![10.0, 10.0]),
+            clarity_c80_db: Some(vec![12.0, 12.0]),
+            excess_group_delay_ms: Some(vec![0.1, 0.1]),
+            ..Default::default()
+        });
+        let mut recordings = vec![take];
+        enrich_results_from_take_csvs(&mut recordings);
+        let thd_db = recordings[0]
+            .result
+            .as_ref()
+            .unwrap()
+            .thd_db
+            .as_ref()
+            .expect("thd_db recovered");
+        assert!((thd_db[0] - (-20.0)).abs() < 1e-9, "got {}", thd_db[0]);
+        assert!((thd_db[1] - (-40.0)).abs() < 1e-9, "got {}", thd_db[1]);
     }
 
     #[test]
